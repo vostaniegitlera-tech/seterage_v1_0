@@ -85,7 +85,7 @@ local state = {
 
     autoSkill = false, autoTrap = false,
     fov = false, targetFov = 90, stretch = false, aspect = "custom",
-    stretchPower = 1.2, perks = false,
+    stretchPower = 1.2, perks = true,
 }
 env[key] = state
 state.isDowned=function(char)
@@ -789,7 +789,7 @@ local function overlayLabel(parent, text, y, height)
     item.Parent = parent
     return item
 end
-perkBox = overlay("KillerPerks", 280, 184, UDim2.new(0, 12, 0, 12), Vector2.new(0, 0))
+perkBox = overlay("KillerPerks", 250, 132, UDim2.new(0, 12, 0, 12), Vector2.new(0, 0))
 perkBox.ZIndex=20
 local perkTitle=overlayLabel(perkBox, "Killer Perks", 4, 24)
 perkTitle.ZIndex=22;perkTitle.Font=Enum.Font.GothamBold
@@ -814,47 +814,56 @@ local function equippedPerks(who)
     -- Conservative adapters only. Never enumerate shared perk definitions or
     -- inventories and present them as the killer's selected loadout.
     local entries, seen = {}, {}
-    local function add(value, origin)
-        if type(value) ~= "string" or value == "" then return end
-        value = value:sub(1, 180)
+    local function add(value, level)
+        if type(value) ~= "string" then return end
+        value = value:match("^%s*(.-)%s*$")
+        if value == "" or value == "0" or value:lower() == "none" or value:lower() == "null"
+            or value:match("^[%[{]") or #value > 100 then return end
         if not seen[value] and #entries < 12 then
             seen[value] = true
-            table.insert(entries, value)
+            local rank = tonumber(level)
+            table.insert(entries, rank and rank > 0 and (value .. " lvl " .. rank) or value)
         end
     end
-    for _, root in ipairs({who, who.Character}) do
+    local function parse(raw)
+        if type(raw) ~= "string" then return end
+        if not raw:match("^%s*[%[{]") then add(raw) return end
+        local ok, data = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
+        if not ok or type(data) ~= "table" then return end
+        if data.name or data.Name then data = {data} end
+        for slot, entry in pairs(data) do
+            if type(entry) == "table" then
+                add(entry.name or entry.Name or entry.perk or entry.PerkName, entry.level or entry.Level)
+            elseif type(slot) == "number" or tostring(slot):lower():match("^perk%d+$") then
+                add(entry)
+            end
+        end
+    end
+    for _, root in ipairs({who.Character, who}) do
         if root then
             for attribute, value in pairs(root:GetAttributes()) do
                 if attribute:match("^EquippedPerk%d+$") or attribute:match("^Perk[1-4]$") then
-                    add(value, "attribute " .. attribute)
-                elseif attribute == "EquippedPerks" and type(value) == "string" then
-                    local ok,decoded=pcall(function()return game:GetService("HttpService"):JSONDecode(value)end)
-                    if ok and type(decoded)=="table"then
-                        local before=#entries
-                        for _,entry in pairs(decoded)do
-                            if type(entry)=="string"then add(entry,"EquippedPerks")
-                            elseif type(entry)=="table"then add(entry.name or entry.Name or entry.perk or entry.PerkName,"EquippedPerks")end
-                        end
-                        if #entries==before then add(value,"EquippedPerks")end
-                    else add(value, "EquippedPerks attribute")end
+                    parse(value)
+                elseif attribute == "EquippedPerks" or attribute == "EquippedKillerPerks" then
+                    parse(value)
                 end
             end
             local roots = {root}
             local loadout = root:FindFirstChild("Loadout")
             if loadout then table.insert(roots, loadout) end
             for _, source in ipairs(roots) do
-                for _, name in ipairs({"EquippedPerks", "ActivePerks"}) do
+                for _, name in ipairs({"EquippedKillerPerks", "EquippedPerks", "ActivePerks"}) do
                     local container = source:FindFirstChild(name)
                     if container then
-                        if container:IsA("StringValue") then add(container.Value, name) end
+                        if container:IsA("StringValue") then parse(container.Value) end
                         for _, item in ipairs(container:GetChildren()) do
                             if item:IsA("StringValue") then
-                                add(item.Value, name)
+                                parse(item.Value)
                             elseif item:IsA("BoolValue") and item.Value then
-                                add(item.Name, name)
+                                add(item.Name)
                             elseif item:IsA("Folder") then
                                 local value = item:GetAttribute("PerkName")
-                                if value then add(value, name) end
+                                if value then add(value, item:GetAttribute("Level")) end
                             end
                         end
                     end
@@ -863,7 +872,7 @@ local function equippedPerks(who)
         end
     end
     table.sort(entries)
-    return entries
+    return entries, seen
 end
 state.perkDiagnostics=function()
     local result={}
@@ -891,8 +900,64 @@ state.perkDiagnostics=function()
     end end
     return result
 end
-updateOverlays = function()
-    perkBox.Visible=false
+do
+    local storage = game:GetService("ReplicatedStorage")
+    local owner, avatar, signal, listener
+    local observed = false
+    local function currentKiller()
+        local found
+        for _, who in ipairs(Players:GetPlayers()) do
+            if isKiller(who) and who.Character and who.Character.Parent then
+                if found then return nil end
+                found = who
+            end
+        end
+        return found
+    end
+    local function syncRound()
+        local who = currentKiller()
+        local character = who and who.Character
+        if owner ~= who or avatar ~= character then
+            owner, avatar, observed = who, character, false
+            perkScroll.CanvasPosition = Vector2.new()
+        end
+    end
+    local function watchEffect()
+        local remotes = storage:FindFirstChild("Remotes")
+        local perks = remotes and remotes:FindFirstChild("KillerPerks")
+        local folder = perks and perks:FindFirstChild("kingscourge")
+        local event = folder and folder:FindFirstChild("KingScourgeStart")
+        if event == signal then return end
+        if listener then listener:Disconnect() end
+        signal, listener = event, nil
+        if event and event:IsA("RemoteEvent") then
+            listener = connect(event.OnClientEvent, function()
+                if not state.alive or not state.perks or event ~= signal then return end
+                syncRound()
+                if owner then observed = true end
+            end)
+        end
+    end
+    updateOverlays = function()
+        if not state.perks then
+            perkBox.Visible, owner, avatar, observed = false, nil, nil, false
+            return
+        end
+        watchEffect()
+        syncRound()
+        perkBox.Visible = owner ~= nil
+        if not owner then return end
+        perkTitle.Text = "Killer Perks • " .. owner.DisplayName
+        local entries, seen = equippedPerks(owner)
+        local lines = {}
+        for _, entry in ipairs(entries) do
+            lines[#lines+1] = "• " .. entry
+        end
+        if observed and not seen["King's Scourge"] then
+            lines[#lines+1] = "Observed: King's Scourge"
+        end
+        perkText.Text = #lines > 0 and table.concat(lines, "\n") or "Waiting for perk data..."
+    end
 end
 
 local setMenuVisible
@@ -4293,6 +4358,7 @@ local text=label("Next round: no published data.",4676,60)
 text.Name="NextRoundInfo"
 toggle("nextRoundMap","Next Map on Screen",4636)
 toggle("nextRoundKiller","Next Killer on Screen",4637)
+toggle("perks","Killer Perks Info",4638)
 local mapPreparing=false
 local mapPreparingAt=0
 local preparedMap=nil
@@ -5105,6 +5171,7 @@ local function groupFor(section,y)
     elseif section=="esp"then
         if y==4636 then return "nextMap","Next Map",6 end
         if y==4637 then return "nextKiller","Next Killer",7 end
+        if y==4638 then return "killerPerks","Killer Perks",8 end
         if y>=4550 and y<=4700 then return "worldStyle","World and Round",5 end
         if y>=6000 then return "espColors","Colors",6 end
         if y>=4000 then return "worldEsp","Objects",3 end
