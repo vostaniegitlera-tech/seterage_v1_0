@@ -81,7 +81,8 @@ local state = {
     crossSize = 12, crossColor = Color3.fromRGB(255, 255, 255),
     uiScale = 1, menuAlpha = 0, parryRadius = 12, faceSensitivity = 0.7,
     parryBind = Enum.KeyCode.Unknown, parryDelay = 0, parryCooldown = 0.2,
-    parryInput = "MouseButton2",
+    parryInput = "MouseButton2", autoDropPallet=false, fastPalletSlide=false, twistCharge=false,
+    palletRange=8, slideRate=1.6,
 
     autoSkill = false, autoTrap = false,
     fov = false, targetFov = 90, stretch = false, aspect = "custom",
@@ -699,7 +700,7 @@ local function numberInput(y,initial,low,high,setValue)
     local hit=Instance.new("TextButton")
     hit.Name="SliderHit";hit.BackgroundTransparency=1;hit.Text="";hit.TextSize=12;hit.Font=Enum.Font.Gotham
     hit.Position=UDim2.fromOffset(0,17);hit.Size=UDim2.new(1,0,0,26);hit.Parent=row
-    local steps={[484]=0.01,[1244]=0.01,[1510]=0.01,[1740]=0.01,[1810]=0.1,[8120]=0.05,[8420]=0.05,[8720]=0.05}
+    local steps={[484]=0.01,[1244]=0.01,[1510]=0.01,[1740]=0.01,[1810]=0.1,[1865]=0.1,[8120]=0.05,[8420]=0.05,[8720]=0.05}
     local step=steps[y]or 1
     local current=initial
     local function render()
@@ -972,6 +973,7 @@ state.cleanup = function()
     if state.resetSurvival then pcall(state.resetSurvival)end
     if state.resetSprint then pcall(state.resetSprint)end
     if state.resetPresentation then pcall(state.resetPresentation)end
+    if state.resetPalletControls then pcall(state.resetPalletControls) end
     state.menuVisible = false
     for field in pairs(toggleButtons) do state[field] = false end
     state.capturingBind = nil
@@ -1191,13 +1193,24 @@ local function parryRecord(event,track,reason)
     parryEvents[#parryEvents+1]=row
     if #parryEvents>40 then table.remove(parryEvents,1)end
 end
-local function parryGeometry(distance, facing, radius, sensitivity)
-    return distance > 0.001 and distance <= radius and facing >= sensitivity
+local function isAttack(track, strict)
+    local anim = track.Animation
+    if not anim or not track.IsPlaying or track.Speed <= 0 then return false end
+    if attackIds[anim.AnimationId:match("%d+")] then return true end
+    if strict then return false end
+    local name = anim.Name:lower():gsub("[^a-z0-9]", "")
+    return name=="basicattack" or name=="m1attack" or name=="m1" or name=="swing"
+end
+local function incoming(enemyRoot, delta, radius, sensitivity)
+    local distance = delta.Magnitude
+    if distance < 0.01 or distance > radius or math.abs(delta.Y) > 5 then return false end
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    return flat.Magnitude > 0.01 and enemyRoot.CFrame.LookVector:Dot(flat.Unit) >= sensitivity
 end
 local function canParry(who, track, observed)
     if not state.alive or not state.parry or not isKiller(who)then return false,"disabled or killer unrecognised"end
-    if Input:GetFocusedTextBox()then return false,"text box focused"end
-    if (not observed and not track.IsPlaying)or track.TimePosition > 0.6 then return false,"animation stopped or too late"end
+    if Input:GetFocusedTextBox() or state.capturingBind or isKiller(player) then return false,"input blocked"end
+    if not isAttack(track,state.antiFakeHit) or track.TimePosition > 0.6 then return false,"not a live attack"end
     local own = player.Character
     local enemy = who.Character
     local ownRoot = own and own:FindFirstChild("HumanoidRootPart")
@@ -1206,15 +1219,20 @@ local function canParry(who, track, observed)
     local enemyHum = enemy and enemy:FindFirstChildOfClass("Humanoid")
     if not ownRoot or not enemyRoot or not hum or hum.Health <= 0
         or not enemyHum or enemyHum.Health <= 0 then return false,"missing character or health"end
-    if own:GetAttribute("Downed") == true or own:GetAttribute("IsDown") == true then return false,"downed"end
+    if state.isDowned(own) or not own:FindFirstChild("Parrying Dagger") then return false,"dagger unavailable"end
+    local action=own:FindFirstChild("CheckInterractable")
+    if action and (action:GetAttribute("isDroppingPallet") or action:GetAttribute("isSliding")
+        or action:GetAttribute("isVaulting")) then return false,"traversal active" end
     local delta = ownRoot.Position - enemyRoot.Position
-    local distance = delta.Magnitude
-    if distance < 0.001 then return false,"zero distance"end
-    if not parryGeometry(distance, enemyRoot.CFrame.LookVector:Dot(delta / distance),
-        state.parryRadius, state.faceSensitivity) then return false,"outside radius or facing threshold"end
+    local facing=state.antiFakeHit and math.max(0.65,state.faceSensitivity) or state.faceSensitivity
+    if not incoming(enemyRoot,delta,state.parryRadius,facing) then return false,"outside radius or facing threshold"end
+    if state.antiFakeHit and track.Length>0 and track.TimePosition/track.Length>0.65 then
+        return false,"attack already ending"
+    end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = {own, enemy}
+    params.RespectCanCollide=true
     if Workspace:Raycast(ownRoot.Position, enemyRoot.Position - ownRoot.Position, params) then return false,"line of sight blocked"end
     return true
 end
@@ -1274,33 +1292,34 @@ local function interruptForParry()
     end
 end
 local function handleAttack(who,track,observed)
-    if not state.parry or state.isDowned() or seenTracks[track]then return end
-    local eligible,reason=canParry(who,track,observed)
-    if not eligible then if observed then parryRecord("skipped",track,reason)end;return end
-    local anim=track.Animation
-    local id=anim and anim.AnimationId:match("%d+")
-    local name=anim and tostring(anim.Name or ""):lower():gsub("[^a-z0-9]","")or ""
-    if state.antiFakeHit and not(id and attackIds[id])then
-        if observed then parryRecord("skipped",track,"anti fake: unknown animation")end
+    if not state.parry or seenTracks[track] or not isAttack(track,state.antiFakeHit) then return end
+    if os.clock()-lastParry<state.parryCooldown then
+        seenTracks[track]=true
+        if observed then parryRecord("skipped",track,"cooldown")end
         return
     end
-    if not(id and attackIds[id])and name~="basicattack"and name~="m1attack"and name~="m1"and name~="swing"then if observed then parryRecord("skipped",track,"unknown animation")end;return end
-    if os.clock()-lastParry<state.parryCooldown then if observed then parryRecord("skipped",track,"cooldown")end;return end
+    local eligible,reason=canParry(who,track,observed)
+    if not eligible then if observed then parryRecord("skipped",track,reason)end;return end
     if nativeParryClient and(nativeParryClient.isParryOnCooldown or nativeParryClient.isParryResolving)then
         if observed then parryRecord("skipped",track,"dagger cooldown")end;return
     end
-    seenTracks[track]=true
+    local attempt={}
+    seenTracks[track]=attempt
+    local epoch, char, attacker = parryEpoch, player.Character, who.Character
     interruptForParry()
+    if epoch~=parryEpoch or seenTracks[track]~=attempt or char~=player.Character or attacker~=who.Character
+        or not canParry(who,track,false) then return end
     local ok,err=pcall(parryInput)
     if ok then
         lastParry=os.clock();parryRecord("input sent",track,err or "virtual input")
         status.Text="Parry: input sent."
     elseif tostring(err):find("dagger not ready",1,true)then
-        local epoch=parryEpoch;local deadline=os.clock()+.3;local char=player.Character
+        local deadline=os.clock()+.3
         task.spawn(function()
             while state.alive and state.parry and parryEpoch==epoch and player.Character==char and os.clock()<deadline do
                 RunService.Heartbeat:Wait()
-                if not track.IsPlaying or not canParry(who,track,false)then break end
+                if epoch~=parryEpoch or seenTracks[track]~=attempt or char~=player.Character or attacker~=who.Character
+                    or os.clock()>=deadline or not canParry(who,track,false)then return end
                 if os.clock()-lastParry>=state.parryCooldown then
                     local sent,reason=pcall(parryInput)
                     if sent then
@@ -1387,7 +1406,7 @@ state.setParry = function(enabled)
 end
 label("AUTO DAGGER / PARRY", 1340, 24)
 toggle("parry", "Auto Parry", 1370)
-toggle("antiFakeHit","Anti Fake Hit · test",1370.1)
+toggle("antiFakeHit","Anti Fake Hit",1370.1)
 do
 local watchers,elapsed={},0
 local crouchSession
@@ -1498,6 +1517,7 @@ local function disableAll()
     if state.resetSprint then state.resetSprint()end
     if state.cancelWidgetDrag then state.cancelWidgetDrag()end
     if state.resetPresentation then state.resetPresentation()end
+    if state.resetPalletControls then state.resetPalletControls() end
     if resetAvatar then resetAvatar()end
     if resetAudio then resetAudio()end
     if resetFastBreak then resetFastBreak() end
@@ -1549,6 +1569,176 @@ end)
 content.CanvasSize = UDim2.fromOffset(0, 2080)
 applyExtras()
 
+
+-- Survivor pallet controls and visual Twist of Fate status.
+do
+    toggle("autoDropPallet","Auto Drop Pallet on Killer",1860)
+    label("Threat range: 3–12 studs",1861,24)
+    numberInput(1862,8,3,12,function(v) state.palletRange=v end)
+    toggle("fastPalletSlide","Fast Pallet Slide",1863)
+    label("Slide animation speed: 1–2.5×",1864,24)
+    numberInput(1865,1.6,1,2.5,function(v) state.slideRate=v end)
+    toggle("twistCharge","Instant Charge · Visual",1870)
+    label("Displays the item's reported status only.",1871,34)
+
+    local slideNames = {
+        RunningSlideAnimation2=true, RunningSlideAnimationReversed2=true,
+        RunningSlideWalkAnimation2=true, RunningSlideWalkAnimationRe2=true,
+    }
+    local changed = {}
+    local function restoreSlide(track, saved)
+        changed[track]=nil
+        if track.IsPlaying and math.abs(track.Speed-saved.applied)<0.001 then
+            track:AdjustSpeed(saved.original)
+        end
+    end
+    local function updateSlide(animator)
+        for track,saved in pairs(changed) do
+            if animator~=saved.animator or not track.IsPlaying or track.Speed<=0 then
+                restoreSlide(track,saved)
+            end
+        end
+        if not animator then return end
+        for _,track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local anim=track.Animation
+            if anim and slideNames[anim.Name] and track.IsPlaying and track.Speed>0 then
+                local saved=changed[track]
+                if not saved or math.abs(track.Speed-saved.applied)>0.001 then
+                    saved={original=track.Speed,animator=animator}
+                    changed[track]=saved
+                end
+                saved.applied=math.max(saved.original,state.slideRate)
+                if math.abs(track.Speed-saved.applied)>0.001 then track:AdjustSpeed(saved.applied) end
+            end
+        end
+    end
+    local function threatened(root,enemy,hum)
+        local delta=root.Position-enemy.Position
+        if not incoming(enemy,delta,state.palletRange,0.45) then return false end
+        local velocity=enemy.AssemblyLinearVelocity
+        local closing=Vector3.new(velocity.X,0,velocity.Z):Dot(delta.Unit)
+        if closing<3 then
+            local animator=hum:FindFirstChildOfClass("Animator")
+            local attacking=false
+            if animator then
+                for _,track in ipairs(animator:GetPlayingAnimationTracks()) do
+                    if track.TimePosition<=0.55 and isAttack(track,false) then attacking=true break end
+                end
+            end
+            if not attacking then return false end
+        end
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={root.Parent,enemy.Parent}
+        params.RespectCanCollide=true
+        return not Workspace:Raycast(enemy.Position,delta,params)
+    end
+    local function killerClose(root)
+        for _,who in ipairs(Players:GetPlayers()) do
+            local char=who~=player and isKiller(who) and who.Character
+            local enemy=char and char:FindFirstChild("HumanoidRootPart")
+            local hum=char and char:FindFirstChildOfClass("Humanoid")
+            if enemy and hum and hum.Health>0 and threatened(root,enemy,hum) then return true end
+        end
+        return false
+    end
+    local function dropPrompt(item)
+        if not item:IsA("GuiObject") or item:IsDescendantOf(gui) then return false end
+        local id=item.Name:lower():gsub("[^a-z]","")
+        if id:find("setting",1,true) or item:FindFirstAncestor("Chat") then return false end
+        if id=="palletdrop" or id=="droppallet" or id=="palletdropprompt" then return true end
+        if item:IsA("TextLabel") or item:IsA("TextButton") then
+            local text=item.Text:lower()
+            return text=="drop pallet" or text=="сбросить палету" or text=="Сбросить палету"
+                or text:match("^%[%w+%]%s*drop pallet$")~=nil
+        end
+        return false
+    end
+    local prompt,nextSearch,used,nextDrop
+    local function dropAvailable(char,now)
+        local action=char:FindFirstChild("CheckInterractable")
+        if action and (action:GetAttribute("isDroppingPallet") or action:GetAttribute("isSliding")
+            or action:GetAttribute("isVaulting")) then return false end
+        local ctx=nativeActionContext
+        local current=ctx and ctx.character==char and ctx.prompts and ctx.prompts.palletDrop
+        if typeof(current)=="Instance" and current:IsA("GuiObject") and current:IsDescendantOf(player.PlayerGui) then
+            return visibleUI(current)
+        end
+        if prompt and prompt.Parent and visibleUI(prompt) and dropPrompt(prompt) then return true end
+        if now<(nextSearch or 0) then return false end
+        nextSearch=now+0.15
+        for _,node in ipairs(player.PlayerGui:GetDescendants()) do
+            if dropPrompt(node) and visibleUI(node) then prompt=node return true end
+        end
+        return false
+    end
+    local function updateDrop(char,now)
+        if not virtualInput or not char or Input:GetFocusedTextBox() or state.capturingBind or state.menuVisible then
+            used=false
+            return
+        end
+        local root=char:FindFirstChild("HumanoidRootPart")
+        if not root or not killerClose(root) then used=nil return end
+        if now<(nextDrop or 0) then return end
+        if not dropAvailable(char,now) then used=nil return end
+        if used and (root.Position-used).Magnitude<5 then return end
+        local bind=player:GetAttribute("kb_droppallet")
+        local ok,key=pcall(function() return Enum.KeyCode[bind and bind~="" and bind or "Space"] end)
+        if not ok or not key or key==Enum.KeyCode.Unknown or Input:IsKeyDown(key) then return end
+        used=root.Position
+        nextDrop=now+1
+        if pcall(function() virtualInput:SendKeyEvent(true,key,false,game) end) then
+            task.delay(0.04,function() pcall(function() virtualInput:SendKeyEvent(false,key,false,game) end) end)
+        end
+    end
+    local charge=overlay("TwistStatus",226,30,UDim2.fromScale(0.5,0.72),Vector2.new(0.5,0.5))
+    local info=overlayLabel(charge,"",0,30)
+    local function read(tool,keys)
+        for _,key in ipairs(keys) do
+            local value=tool:GetAttribute(key)
+            if value~=nil then return value end
+            local child=tool:FindFirstChild(key)
+            if child and (child:IsA("StringValue") or child:IsA("BoolValue")
+                or child:IsA("IntValue") or child:IsA("NumberValue")) then return child.Value end
+        end
+    end
+    local function itemStatus(tool)
+        local ammo=tonumber(read(tool,{"Ammo","Bullets","ShotsLeft","AmmoCount"}) or "")
+        if ammo and ammo<=0 then return "Empty" end
+        local ready=read(tool,{"Ready","IsReady","FullyCharged","IsCharged"})
+        local statusName=tostring(read(tool,{"ChargeState","Status","State"}) or ""):lower()
+        if ready==false or statusName=="charging" or statusName=="cooldown" or statusName=="reloading"
+            or statusName=="empty" or statusName=="not ready" then return "Not ready" end
+        if ready==true or statusName=="ready" then return "Ready" end
+        return "Status unavailable"
+    end
+    local tickAt=0
+    connect(RunService.Heartbeat,function()
+        if not state.alive then return end
+        local now=os.clock()
+        if now<tickAt then return end
+        tickAt=now+0.03
+        if not (state.fastPalletSlide or state.autoDropPallet or state.twistCharge) then
+            if next(changed) then updateSlide(nil) end
+            used=false
+            charge.Visible=false
+            return
+        end
+        local char=player.Character
+        local hum=char and char:FindFirstChildOfClass("Humanoid")
+        local active=hum and hum.Health>0 and not isKiller(player) and not state.isDowned(char)
+        updateSlide(active and state.fastPalletSlide and hum:FindFirstChildOfClass("Animator") or nil)
+        updateDrop(active and state.autoDropPallet and char or nil,now)
+        local tool=active and state.twistCharge and (char:FindFirstChild("Twist of Fate") or char:FindFirstChild("TwistOfFate"))
+        charge.Visible=not not tool
+        if tool then info.Text="Twist of Fate · "..itemStatus(tool) end
+    end)
+    state.resetPalletControls=function()
+        updateSlide(nil)
+        charge.Visible=false
+        used,prompt,nextDrop,nextSearch=false,nil,nil,nil
+    end
+end
 
 -- Fast Break Pallet uses the existing reported rate attribute plus known animations.
 -- Client attribute readback does not prove a shorter server timer.
@@ -2098,6 +2288,7 @@ local schemaNumbers={
     crossSize={2,40,1020},uiScale={0.6,1.5},
     parryRadius={2,25,1440},faceSensitivity={-1,1,1510},parryDelay={0,0.5,1740},
     parryCooldown={0.2,5,1810},breakMultiplier={1,10,2200},
+    palletRange={3,12,1862},slideRate={1,2.5,1865},
     hiddenFov={35,400,2826},hiddenStrength={1,40,2896},vaultSpeedValue={1,20,2497},
     veilSpearFov={50,499,2983},veilSpearDistance={20,299,2985},
     killerAimStrength={1,40,2988},
@@ -5150,6 +5341,8 @@ local groupsByPage={}
 state.groupIds={}
 local function groupFor(section,y)
     if section=="survival"then
+        if y>=1860 and y<=1865 then return "palletControls","Pallets",2 end
+        if y==1870 or y==1871 then return "twistCharge","Twist of Fate",3 end
         if y>=9300 and y<9700 then return "emotes","Emotes",7 end
         if y>=3600 and y<=3900 then return "survivorProtection","Cheat Mode",5 end
         if y>=9000 then return "customAudio","Custom Sounds",7 end
