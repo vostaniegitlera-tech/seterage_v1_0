@@ -1647,7 +1647,7 @@ content.CanvasSize = UDim2.fromOffset(0, 2080)
 applyExtras()
 
 
--- Survivor pallet controls and Twist of Fate intro aim.
+-- Survivor pallet controls and automatic Twist of Fate charging.
 do
     toggle("autoDropPallet","Auto Drop Pallet on Killer",1860)
     label("Threat range: 3–12 studs",1861,24)
@@ -1656,7 +1656,7 @@ do
     label("Slide animation speed: 1–2.5×",1864,24)
     numberInput(1865,1.6,1,2.5,function(v) state.slideRate=v end)
     toggle("twistCharge","Instant Charge",1870)
-    label("Intro charge · ~ means estimated. 100% requires item confirmation.",1871,44)
+    label("Auto-charge while equipped. Hold RMB to aim. Esc pauses until RMB. ~ means estimated.",1871,44)
 
     local slideNames = {
         RunningSlideAnimation2=true, RunningSlideAnimationReversed2=true,
@@ -1814,17 +1814,16 @@ do
         if mode=="idle" or mode=="uncharged" then return 0,"idle" end
         return nil,"unknown"
     end
-    local storage=game:GetService("ReplicatedStorage")
     local right=Enum.UserInputType.MouseButton2
     local owned,focused,injecting=nil,true,false
     local lastRunner
-    local pendingUntil,wasIntro,retries,nextTry=0,false,0,0
     local session
     local soundNames={chargecomplete=true,fullycharged=true,charged=true,chargeready=true,
         fullcharge=true,gunready=true,ready=true,chargefinish=true,chargeend=true,chargedup=true}
     local function aimName(name)
         local id=normalized(name)
         return id:find("aim",1,true) or id:find("charge",1,true)
+            or id=="gunhold" or id=="pistolhold" or id=="revolverhold"
     end
     local function indexAsset(data,item)
         if item:IsA("Sound") then
@@ -1868,7 +1867,7 @@ do
         local id=anim.AnimationId:match("%d+")
         local name=normalized(anim.Name)
         if not (id and data.ids[id]) and not (aimName(name) and
-            (anim:IsDescendantOf(data.tool) or name=="aim" or name=="aimanimation"
+            (anim:IsDescendantOf(data.tool) or name=="aim" or name=="aimanimation" or name=="aimidle"
                 or name:find("pistol",1,true) or name:find("twist",1,true)
                 or name:find("gun",1,true) or name:find("revolver",1,true))) then return end
         if track.WeightTarget>0.001 then
@@ -1927,17 +1926,6 @@ do
             game:GetService("SoundService"):PlayLocalSound(cue)
         end)
     end
-    local function inIntro()
-        if storage:GetAttribute("RankedState")=="Intro" then return true end
-        local cover=player.PlayerGui:FindFirstChild("Darkness")
-        local frame=cover and cover:FindFirstChild("Frame")
-        local map=frame and frame:FindFirstChild("MapInfo")
-        if map and map:IsA("GuiObject") and visibleUI(map) then return true end
-        local camera=Workspace.CurrentCamera
-        return state.twistMapAt~=nil and os.clock()-state.twistMapAt<45
-            and camera~=nil and camera.CameraType==Enum.CameraType.Scriptable
-            and frame~=nil and visibleUI(frame)
-    end
     local function sendAim(down)
         injecting=true
         local ok=pcall(function()
@@ -1950,38 +1938,48 @@ do
     local function stopCharge()
         local previous=owned
         owned=nil
+        if session then
+            session.started,session.completed,session.manual=nil,nil,nil
+            restorePose(session)
+        end
         state.twistAiming,state.twistRun,lastRunner=nil,nil,nil
-        if session then restorePose(session) end
         if previous then sendAim(false) end
     end
     local function cancelCharge()
-        pendingUntil=0
-        if session then session.started,session.completed=nil,nil end
         stopCharge()
+        if session then session.retryAt=os.clock()+0.35 end
     end
     connect(Input.WindowFocusReleased,function() focused=false cancelCharge() end)
     connect(Input.WindowFocused,function() focused=true end)
     connect(Input.InputEnded,function(input)
-        if input.UserInputType==right and owned and not injecting then
-            owned=nil
-            pendingUntil=0
-            if session then restorePose(session) session.started=nil end
-            state.twistAiming,state.twistRun=nil,nil
-        end
+        if input.UserInputType~=right or injecting or not session then return end
+        -- Physical release has already ended the hold. Never send a second up.
+        owned=nil
+        cancelCharge()
     end)
     connect(Input.InputBegan,function(input)
-        if input.KeyCode==Enum.KeyCode.Escape and not injecting then cancelCharge() end
+        if injecting or not session then return end
+        if input.UserInputType==right then
+            -- A synthetic down may arrive on the following frame.
+            if owned and os.clock()-owned.start<0.08 then return end
+            if owned then
+                -- Hand the existing hold to the player without a release/repress.
+                owned=nil
+                restorePose(session)
+            end
+            session.manual=true
+            session.paused=false
+            return
+        end
+        if input.KeyCode==Enum.KeyCode.Escape then
+            session.paused=true
+            cancelCharge()
+        end
         if state.twistRun and input.KeyCode.Name==(player:GetAttribute("kb_sprint") or "LeftShift") then
             state.twistRun=nil
         end
     end)
     local function updateCharge(char,tool,now)
-        local intro=inIntro()
-        if intro and not wasIntro then
-            pendingUntil=now+25
-            retries,nextTry=0,0
-        end
-        wasIntro=intro
         if session and (session.tool~=tool or session.char~=char) then
             stopCharge()
             clearSession()
@@ -1998,33 +1996,32 @@ do
         local percent,kind=progress(tool)
         local aim=char:GetAttribute("Aiming")
         local bind=player:GetAttribute("kb_item")
-        local blocked=state.freeCursor or not focused or (state.menuVisible and not collapsed)
-            or state.capturingBind or Input:GetFocusedTextBox() or (bind and bind~="" and bind~="MouseButton2")
-            or kind=="empty" or kind=="blocked"
-        local held=Input:IsMouseButtonPressed(right)
+        local action=char:FindFirstChild("CheckInterractable")
+        local busy=action and (action:GetAttribute("isSliding") or action:GetAttribute("isVaulting")
+            or action:GetAttribute("isDroppingPallet") or action:GetAttribute("isHealing")
+            or action:GetAttribute("isRepairing"))
+        local blocked=data.paused or busy or state.selfHealing or state.freeCursor or not focused
+            or (state.menuVisible and not collapsed) or state.capturingBind or Input:GetFocusedTextBox()
+            or (bind and bind~="" and bind~="MouseButton2") or kind=="empty" or kind=="blocked"
+        local held=data.manual or Input:IsMouseButtonPressed(right)
         if blocked then
             if owned then cancelCharge() end
-            data.started=nil
+            data.started,data.completed=nil,nil
             state.twistAiming,state.twistRun,lastRunner=nil,nil,nil
         else
-            if held and not owned then pendingUntil=0 end
-            if owned and aim==true then owned.confirmed=owned.confirmed or now end
-            if owned and aim~=true and kind~="full" and (owned.confirmed or now-owned.start>0.6 and
-                (aim==false or (owned.intro and not intro))) then
-                local confirmed=owned.confirmed
+            if owned and aim==true then owned.confirmed=true end
+            if owned and aim==false and not (percent and percent>0) and (owned.confirmed or now-owned.start>0.7) then
                 stopCharge()
-                if confirmed then pendingUntil=0 end
-                nextTry=now+0.2
+                data.retryAt=now+0.35
                 held=false
             end
-            if kind=="full" then pendingUntil=0 end
-            if not owned and not held and aim~=true and now<pendingUntil and now>=nextTry
-                and retries<(intro and 1 or 2) and virtualInput and Input.MouseEnabled then
-                retries+=1
+            if not owned and not held and aim~=true and kind~="full" and now>=(data.retryAt or 0)
+                and virtualInput and Input.MouseEnabled then
+                lastRunner=char:GetAttribute("Sprinting")==true and char or nil
                 if sendAim(true) then
-                    owned={tool=tool,char=char,start=now,intro=intro}
+                    owned={tool=tool,char=char,start=now}
                 end
-                nextTry=now+0.8
+                data.retryAt=now+1
             end
             if owned then maskPose(data) end
             if aim==true or held or owned then
@@ -2036,10 +2033,10 @@ do
                 lastRunner=char:GetAttribute("Sprinting")==true and char or nil
                 state.twistAiming,state.twistRun=nil,nil
             end
-            if aim==true or (aim==nil and (held or owned)) then
+            if aim==true or ((aim==nil or (percent and percent>0)) and (held or owned)) then
                 data.started=data.started or now
             else
-                data.started=nil
+                data.started,data.completed=nil,nil
             end
         end
 
@@ -2057,11 +2054,7 @@ do
         else
             data.notified=false
         end
-        if owned and (kind=="full" or now-(owned.confirmed or owned.start)>=(kind=="measured" and 10 or 3.2)) then
-            pendingUntil=0
-            stopCharge()
-            data.started=nil
-        end
+        -- Releasing the input on completion would reset the game reticle.
         data.previous=percent or 0
         state.twistStatus=(estimated and "~" or "")..tostring(percent or 0).."%"
         info.Text="Twist of Fate · "..state.twistStatus
@@ -2075,7 +2068,6 @@ do
         if not state.twistCharge then
             if owned or state.twistAiming then cancelCharge() end
             if session then clearSession() end
-            wasIntro,pendingUntil=false,0
             charge.Visible=false
         end
         if not (state.fastPalletSlide or state.autoDropPallet or state.twistCharge) then
@@ -2097,7 +2089,6 @@ do
     state.resetPalletControls=function()
         cancelCharge()
         clearSession()
-        wasIntro=false
         updateSlide(nil)
         charge.Visible=false
         used,prompt,nextDrop,nextSearch=false,nil,nil,nil
@@ -4988,7 +4979,6 @@ local function watchMapPreparation()
         loadConnection=connect(remote.OnClientEvent,function(action)
             if action=="PrepareMap"then
                 mapPreparing=true;mapPreparingAt=os.clock();preparedMap=nil
-                state.twistMapAt=mapPreparingAt
             end
         end)
     end
