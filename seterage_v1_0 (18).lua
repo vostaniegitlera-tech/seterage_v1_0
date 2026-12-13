@@ -690,11 +690,13 @@ do
         local view = cam.ViewportSize
         if view.X<=0 or view.Y<=0 then return end
         local target = state.aspect=="4:3" and 4/3 or (state.aspect=="16:10" and 16/10 or nil)
-        local ratio = math.clamp(target and (view.X/view.Y)/target or state.stretchPower,0.5,2)
+        local ratio = math.clamp(target and (view.X/view.Y)/target or state.stretchPower,0.25,3)
         if saved.method~=state.stretchMode or saved.ratio~=ratio then
             resetStretch()
             saved.method, saved.ratio = state.stretchMode, ratio
-            saved.native = state.stretchMode~="Matrix"
+            -- Avoid relying on native readback for extreme projection settings.
+            saved.forceMatrix = ratio<0.85 or ratio>2
+            saved.native = not saved.forceMatrix and state.stretchMode~="Matrix"
         end
         if saved.native then
             local ok = pcall(function()
@@ -708,7 +710,7 @@ do
             saved.native=false
             if saved.stretch~=nil then pcall(function() cam.ViewStretch=saved.stretch end) end
         end
-        if state.stretchMode=="Native" then
+        if state.stretchMode=="Native" and not saved.forceMatrix then
             if state.cameraAdapter~="Unsupported" then status.Text="Native stretch unavailable. Select Auto." end
             state.cameraAdapter="Unsupported"
             return
@@ -717,14 +719,13 @@ do
         clearMatrix()
         if math.abs(ratio-1)<0.0001 then state.cameraAdapter="Matrix" return end
         local base = cam.CFrame
-        local scaleX = 1/ratio
-        local x = base.RightVector
-        if x.Magnitude<0.0001 then return end
-        -- Replace the horizontal scale rather than multiplying it on every write.
-        local factor = scaleX/x.Magnitude
-        cam.CFrame = base * CFrame.new(0,0,0,factor,0,0,0,1,0,0,0,1)
+        -- Compress one axis only. Never expand the right vector beyond unit length.
+        local scaleX,scaleY = math.min(1,1/ratio),math.min(1,ratio)
+        local x,y = base.RightVector.Magnitude,base.UpVector.Magnitude
+        if x<0.0001 or y<0.0001 then return end
+        cam.CFrame = base * CFrame.new(0,0,0,scaleX/x,0,0,0,scaleY/y,0,0,0,1)
         local result = cam.CFrame
-        if math.abs(result.RightVector.Magnitude-scaleX)>0.001 then
+        if math.abs(result.RightVector.Magnitude-scaleX)>0.001 or math.abs(result.UpVector.Magnitude-scaleY)>0.001 then
             cam.CFrame=base
             if state.cameraAdapter~="Unsupported" then status.Text="Matrix stretch unavailable. Select Auto." end
             state.cameraAdapter="Unsupported"
@@ -826,8 +827,8 @@ presetButton = button("Preset: custom", 414, function()
     presetButton.Text = "Preset: " .. (state.aspect == "custom" and "custom" or state.aspect)
     updateCamera()
 end)
-label("Custom strength: 0.5–2.0; 1 is normal", 456, 24)
-numberInput(484, 1.2, 0.5, 2, function(v)
+label("Custom strength: 0.25–3.0; 1 is normal", 456, 24)
+numberInput(484, 1.2, 0.25, 3, function(v)
     state.stretchPower, state.aspect = v, "custom"
     presetButton.Text = "Preset: custom"
     updateCamera()
@@ -1644,7 +1645,7 @@ content.CanvasSize = UDim2.fromOffset(0, 2080)
 applyExtras()
 
 
--- Survivor pallet controls and visual Twist of Fate status.
+-- Survivor pallet controls and Twist of Fate intro aim.
 do
     toggle("autoDropPallet","Auto Drop Pallet on Killer",1860)
     label("Threat range: 3–12 studs",1861,24)
@@ -1652,8 +1653,8 @@ do
     toggle("fastPalletSlide","Fast Pallet Slide",1863)
     label("Slide animation speed: 1–2.5×",1864,24)
     numberInput(1865,1.6,1,2.5,function(v) state.slideRate=v end)
-    toggle("twistCharge","Instant Charge · Visual",1870)
-    label("Displays the item's reported status only.",1871,34)
+    toggle("twistCharge","Instant Charge · Intro",1870)
+    label("Auto-hold aim at round start. Esc cancels. Keep sprint speed while aiming.",1871,44)
 
     local slideNames = {
         RunningSlideAnimation2=true, RunningSlideAnimationReversed2=true,
@@ -1786,12 +1787,130 @@ do
         if ready==true or statusName=="ready" then return "Ready" end
         return "Status unavailable"
     end
+    local storage=game:GetService("ReplicatedStorage")
+    local right=Enum.UserInputType.MouseButton2
+    local owned,focused,injecting=nil,true,false
+    local lastRunner
+    local pendingUntil,wasIntro,retries,nextTry=0,false,0,0
+    local function inIntro()
+        if storage:GetAttribute("RankedState")=="Intro" then return true end
+        local cover=player.PlayerGui:FindFirstChild("Darkness")
+        local frame=cover and cover:FindFirstChild("Frame")
+        local map=frame and frame:FindFirstChild("MapInfo")
+        if map and map:IsA("GuiObject") and visibleUI(map) then return true end
+        local camera=Workspace.CurrentCamera
+        return state.twistMapAt~=nil and os.clock()-state.twistMapAt<45
+            and camera~=nil and camera.CameraType==Enum.CameraType.Scriptable
+            and frame~=nil and visibleUI(frame)
+    end
+    local function sendAim(down)
+        injecting=true
+        local ok=pcall(function()
+            local p=Input:GetMouseLocation()
+            virtualInput:SendMouseButtonEvent(p.X,p.Y,1,down,game,0)
+        end)
+        injecting=false
+        return ok
+    end
+    local function stopCharge()
+        local previous=owned
+        owned=nil
+        state.twistAiming,state.twistRun,lastRunner=nil,nil,nil
+        if previous then sendAim(false) end
+    end
+    local function cancelCharge()
+        pendingUntil=0
+        stopCharge()
+    end
+    connect(Input.WindowFocusReleased,function() focused=false cancelCharge() end)
+    connect(Input.WindowFocused,function() focused=true end)
+    connect(Input.InputEnded,function(input)
+        if input.UserInputType==right and owned and not injecting then
+            owned=nil
+            pendingUntil=0
+            state.twistAiming=nil
+        end
+    end)
+    connect(Input.InputBegan,function(input)
+        if input.KeyCode==Enum.KeyCode.Escape and not injecting then cancelCharge() end
+        if state.twistRun and input.KeyCode.Name==(player:GetAttribute("kb_sprint") or "LeftShift") then
+            state.twistRun=nil
+        end
+    end)
+    local function updateCharge(char,tool,now)
+        local intro=inIntro()
+        if intro and not wasIntro then
+            pendingUntil=now+25
+            retries,nextTry=0,0
+        end
+        wasIntro=intro
+        local team=player.Team and player.Team.Name:lower()
+        if owned and (owned.tool~=tool or owned.char~=char or now-owned.start>30) then cancelCharge() end
+        if not tool or (team~="survivor" and team~="survivors") then
+            stopCharge()
+            charge.Visible=false
+            return
+        end
+        charge.Visible=true
+        local result=itemStatus(tool)
+        local aim=char:GetAttribute("Aiming")
+        local blocked=not focused or (state.menuVisible and not collapsed) or state.capturingBind or Input:GetFocusedTextBox()
+        local bind=player:GetAttribute("kb_item")
+        local standard=not bind or bind=="" or bind=="MouseButton2"
+        if blocked or not standard or result=="Empty" then
+            if owned then cancelCharge() end
+            state.twistAiming,state.twistRun,lastRunner=nil,nil,nil
+        else
+            if owned and aim==true then owned.confirmed=true end
+            if owned and aim~=true and result~="Ready" and (owned.confirmed or now-owned.start>0.6 and
+                (aim==false or (owned.intro and not intro))) then
+                local confirmed=owned.confirmed
+                stopCharge()
+                if confirmed then pendingUntil=0 end
+                nextTry=now+0.2
+            end
+            local held=Input:IsMouseButtonPressed(right)
+            if not owned and held then pendingUntil=0 end
+            if not owned and not held and aim~=true and result~="Ready"
+                and now<pendingUntil and now>=nextTry and retries<(intro and 1 or 2)
+                and virtualInput and Input.MouseEnabled then
+                retries+=1
+                if sendAim(true) then
+                    owned={tool=tool,char=char,start=now,intro=intro}
+                end
+                nextTry=now+0.8
+            end
+            if aim==true or held or owned then
+                if state.twistAiming~=char then
+                    state.twistRun=player:GetAttribute("runtoggle")==true and lastRunner==char and char or nil
+                end
+                state.twistAiming=char
+            else
+                lastRunner=char:GetAttribute("Sprinting")==true and char or nil
+                state.twistAiming,state.twistRun=nil,nil
+            end
+        end
+        if result~="Empty" and result~="Ready" then
+            if not standard then result="Requires RMB bind"
+            elseif aim==true then result="Aiming"
+            elseif owned then result="Aim requested"
+            elseif now<pendingUntil and blocked then result="Waiting for input"
+            end
+        end
+        info.Text="Twist of Fate · "..result
+        state.twistStatus=result
+    end
     local tickAt=0
     connect(RunService.Heartbeat,function()
         if not state.alive then return end
         local now=os.clock()
         if now<tickAt then return end
         tickAt=now+0.03
+        if not state.twistCharge then
+            if owned or state.twistAiming then cancelCharge() end
+            wasIntro,pendingUntil=false,0
+            charge.Visible=false
+        end
         if not (state.fastPalletSlide or state.autoDropPallet or state.twistCharge) then
             if next(changed) then updateSlide(nil) end
             used=false
@@ -1803,11 +1922,14 @@ do
         local active=hum and hum.Health>0 and not isKiller(player) and not state.isDowned(char)
         updateSlide(active and state.fastPalletSlide and hum:FindFirstChildOfClass("Animator") or nil)
         updateDrop(active and state.autoDropPallet and char or nil,now)
-        local tool=active and state.twistCharge and (char:FindFirstChild("Twist of Fate") or char:FindFirstChild("TwistOfFate"))
-        charge.Visible=not not tool
-        if tool then info.Text="Twist of Fate · "..itemStatus(tool) end
+        if state.twistCharge then
+            local tool=active and hum.Health>50 and (char:FindFirstChild("Twist of Fate") or char:FindFirstChild("TwistOfFate"))
+            updateCharge(char,tool,now)
+        end
     end)
     state.resetPalletControls=function()
+        cancelCharge()
+        wasIntro=false
         updateSlide(nil)
         charge.Visible=false
         used,prompt,nextDrop,nextSearch=false,nil,nil,nil
@@ -2358,7 +2480,7 @@ label("No Slowdown and Twist of Fate Silent Aim require game data.\nNormal WalkS
 
 -- JSON import/export: declarative values only; no Lua or external code execution.
 local schemaNumbers={
-    targetFov={40,120,330},stretchPower={0.5,2,484},
+    targetFov={40,120,330},stretchPower={0.25,3,484},
     crossSize={2,40,1020},uiScale={0.6,1.5},
     parryRadius={2,25,1440},faceSensitivity={-1,1,1510},parryDelay={0,0.5,1740},
     parryCooldown={0.2,5,1810},breakMultiplier={1,10,2200},
@@ -4634,6 +4756,7 @@ local function watchMapPreparation()
         loadConnection=connect(remote.OnClientEvent,function(action)
             if action=="PrepareMap"then
                 mapPreparing=true;mapPreparingAt=os.clock();preparedMap=nil
+                state.twistMapAt=mapPreparingAt
             end
         end)
     end
@@ -4904,29 +5027,7 @@ end
 -- Native survival helpers. These do not alter health or grant items/perks.
 do
 local slowHum,slowOriginal,slowApplied
-local speedHum,normalSpeed,sprintSpeed
-local healSession
-local movementController,controllerScanAt,controllerScanning=nil,0,false
-local function findMovementController(char)
-    if movementController and rawget(movementController,"character")==char then return movementController end
-    movementController=nil
-    if not char or type(getgc)~="function" or controllerScanning or os.clock()<controllerScanAt then return nil end
-    controllerScanAt=os.clock()+3;controllerScanning=true
-    task.spawn(function()
-        local ok,objects=pcall(getgc,true)
-        if ok and type(objects)=="table"then
-            for _,candidate in ipairs(objects)do
-                if type(candidate)=="table" and rawget(candidate,"character")==char
-                    and rawget(candidate,"isSlowedFromFall")~=nil and rawget(candidate,"_movement")~=nil then
-                    if state.alive and player.Character==char then movementController=candidate end
-                    break
-                end
-            end
-        end
-        controllerScanning=false
-    end)
-    return nil
-end
+local speedHum,healSession
 local healInfo=label("Self Heal: press while injured and not downed.",3894,34);healInfo.Name="SelfHealInfo";state.healInfo=healInfo
 local function boolFlag(object,name)
     if not object then return false end
@@ -4952,15 +5053,120 @@ local function busy(char,hum)
         or anyFlag(char,hum,{"Hooked","IsHooked","Carried","BeingCarried","Stunned","Frozen","Repairing","Healing","Vaulting","IsVaulting","UsingItem","Attacking","Crouching","MovementLocked","Rooted"})
 end
 local function sprinting(char,hum)
-    if boolFlag(char,"Sprinting")or boolFlag(hum,"Sprinting")then return true end
-    local held=false;pcall(function()held=Input:IsKeyDown(Enum.KeyCode.LeftShift)end);return held
+    if boolFlag(char,"Sprinting") or boolFlag(hum,"Sprinting") then return true end
+    if Input:GetFocusedTextBox() then return false end
+    local key=player:GetAttribute("kb_sprint")
+    local ok,held=pcall(function()
+        return Input:IsKeyDown(Enum.KeyCode[type(key)=="string" and key~="" and key or "LeftShift"])
+    end)
+    return ok and held
 end
+
 local function releaseSlow(ended)
-    if slowHum then pcall(function()
-        if not ended and slowHum.WalkSpeed==slowApplied then slowHum.WalkSpeed=slowOriginal end
-    end)end
+    local hum,original,applied=slowHum,slowOriginal,slowApplied
     slowHum,slowOriginal,slowApplied=nil,nil,nil
+    if not ended and hum and hum.Parent and hum.WalkSpeed==applied then hum.WalkSpeed=original end
 end
+
+-- Slow and Slowserver supply durations, including an optional second stage.
+local effectChar, effectUntil, fallPeak, landingUntil=nil,0,nil,0
+local function onSlow(speed,seconds,extra)
+    if type(speed)~="number" or speed<=0 or speed>=17 or type(seconds)~="number" or seconds<=0 then return end
+    if player.Character~=effectChar then effectUntil=0 end
+    effectChar=player.Character
+    local duration=seconds+(type(extra)=="number" and math.max(0,extra) or 0)
+    effectUntil=math.max(effectUntil,os.clock()+math.min(duration,60))
+end
+local mechanics=game:GetService("ReplicatedStorage")
+local sources={}
+local function watchSlowSignals()
+    local remotes=mechanics:FindFirstChild("Remotes")
+    local folder=remotes and remotes:FindFirstChild("Mechanics")
+    for _,name in ipairs({"Slow","Slowserver"}) do
+        local event=folder and folder:FindFirstChild(name)
+        local previous=sources[name]
+        if previous and previous.event~=event then
+            previous.link:Disconnect()
+            sources[name]=nil
+        end
+        if event and not sources[name] then
+            local signal
+            if event:IsA("BindableEvent") then signal=event.Event
+            elseif event:IsA("RemoteEvent") then signal=event.OnClientEvent end
+            if signal then sources[name]={event=event,link=connect(signal,onSlow)} end
+        end
+    end
+end
+watchSlowSignals()
+local function busyForSpeed(char,hum,aim)
+    local action=char:FindFirstChild("CheckInterractable")
+    if action and (action:GetAttribute("isSliding") or action:GetAttribute("isVaulting")
+        or action:GetAttribute("isDroppingPallet") or action:GetAttribute("isHealing")
+        or action:GetAttribute("isRepairing")) then return true end
+    local root=char:FindFirstChild("HumanoidRootPart")
+    if not root or root.Anchored or root:HasTag("doing action") or hum.Sit or hum.PlatformStand then return true end
+    if state.selfHealing or hum.Health<=50 or char:GetAttribute("Crouchingser")==true then return true end
+    if not aim and (boolFlag(char,"UsingItem") or boolFlag(char,"Aiming")) then return true end
+    return anyFlag(char,hum,{"Hooked","IsHooked","Carried","IsCarried","BeingCarried","Stunned","IsStunned",
+        "Frozen","Repairing","Healing","Vaulting","IsVaulting","Attacking","Crouching","MovementLocked","Rooted"})
+end
+local function speedTarget(char,hum,now)
+    if hum.WalkSpeed<=0 or state.isDowned(char) or isKiller(player) then return nil,"locked" end
+    local team=player.Team and player.Team.Name:lower()
+    if team~="survivor" and team~="survivors" then return nil,"outside round" end
+    local aim=state.twistCharge and state.twistAiming==char
+    local running=sprinting(char,hum) or (aim and state.twistRun==char)
+    local normal=running and 17 or 10
+    local cap=char:GetAttribute("PaceCap")
+    local walk=char:GetAttribute("walkboost")
+    local timed=effectChar==char and now<effectUntil
+    local reduced=type(cap)=="number" and cap>0 and cap<normal
+        or not running and type(walk)=="number" and walk>0 and walk<1
+        or slowed(char,hum)
+    local protect=state.noSlowdown and (reduced or timed or now<landingUntil)
+    if not protect and not (aim and running) then return nil,"idle" end
+    if busyForSpeed(char,hum,aim) then return nil,"action" end
+    if not protect and (reduced or timed or now<landingUntil) then return nil,"other effect" end
+    return normal, timed and "timed slow" or reduced and "speed modifier" or now<landingUntil and "landing" or "aim"
+end
+local function updateMovement()
+    local char=player.Character
+    local hum=char and char:FindFirstChildOfClass("Humanoid")
+    if hum~=speedHum then
+        releaseSlow(false)
+        speedHum,fallPeak,landingUntil=hum,nil,0
+        if effectChar~=char then effectChar,effectUntil=nil,0 end
+    end
+    if not state.alive or not hum or not (state.noSlowdown or (state.twistCharge and state.twistAiming)) then
+        releaseSlow(false)
+        fallPeak,landingUntil=nil,0
+        state.slowdownStatus="off"
+        return
+    end
+    local now=os.clock()
+    local root=char:FindFirstChild("HumanoidRootPart")
+    if root and hum.FloorMaterial==Enum.Material.Air then
+        fallPeak=math.max(fallPeak or root.Position.Y,root.Position.Y)
+    elseif root and fallPeak then
+        if fallPeak-root.Position.Y>=4 then landingUntil=now+1.25 end
+        fallPeak=nil
+    end
+    local target,reason=speedTarget(char,hum,now)
+    state.slowdownStatus=reason
+    if not target then
+        local keep=slowHum and reason=="idle" and not state.twistAiming and slowApplied==(sprinting(char,hum) and 17 or 10)
+        releaseSlow(keep)
+        return
+    end
+    if slowHum==hum and slowApplied~=target then releaseSlow(false) end
+    if hum.WalkSpeed<target then
+        slowHum,slowOriginal,slowApplied=hum,hum.WalkSpeed,target
+        hum.WalkSpeed=target
+    elseif hum.WalkSpeed>target then
+        releaseSlow(true)
+    end
+end
+connect(RunService.PreSimulation,updateMovement)
 local function stopHealing()
     local session=healSession;healSession=nil;state.selfHealing=false
     if session then pcall(function()
@@ -4972,8 +5178,8 @@ state.resetSurvival=function()releaseSlow(false);stopHealing()end
 local function injured(char,hum)
     return not state.isDowned(char)and hum.Health>50 and hum.Health<95 and hum.Health<hum.MaxHealth
 end
-toggle("noSlowdown","No slowdown",3800)
-label("Movement speed during recognised slowdown · test.",3840,28)
+toggle("noSlowdown","No Slowdown",3800)
+label("Restore normal movement during slows and after landing.",3840,28)
 local function toggleSelfHeal()
     if healSession then stopHealing();healInfo.Text="Self Heal stopped.";return end
     local char=player.Character;local hum=char and char:FindFirstChildOfClass("Humanoid")
@@ -5033,38 +5239,7 @@ connect(RunService.Heartbeat,function(dt)
     elapsed=elapsed+dt;if elapsed<.1 then return end;elapsed=0
     local char=player.Character;local hum=char and char:FindFirstChildOfClass("Humanoid")
     local active=state.alive and hum and hum.Health>0 and not state.isDowned(char)
-    if hum~=speedHum then releaseSlow(false);speedHum=hum;normalSpeed,sprintSpeed=nil,nil;stopHealing()end
-    local controller=state.noSlowdown and active and findMovementController(char)
-    local fallSlow=controller and rawget(controller,"isSlowedFromFall")==true
-    local hasSlow=active and (slowed(char,hum) or fallSlow)
-    local isBusy=active and busy(char,hum)
-    if active and not hasSlow and not isBusy and hum.WalkSpeed>=4 then
-        if sprinting(char,hum)then sprintSpeed=hum.WalkSpeed else normalSpeed=hum.WalkSpeed end
-    end
-    if active and state.noSlowdown and hasSlow and not isBusy and hum.WalkSpeed>0 then
-        local boost=char:GetAttribute("speedboost")
-        local baseline=(sprinting(char,hum)and sprintSpeed or normalSpeed)
-            or hum:GetAttribute("BaseWalkSpeed")or char:GetAttribute("BaseWalkSpeed")
-        if type(boost)=="number" and boost>0 and boost<1 then
-            local running=sprinting(char,hum)
-            local standard=running and char:GetAttribute("Speed") or 10
-            if type(standard)~="number" or standard<1 or standard>40 then standard=running and 17 or 10 end
-            baseline=math.max(type(baseline)=="number" and baseline or 0,standard)
-        end
-        if fallSlow then
-            local running=sprinting(char,hum)
-            local standard=running and char:GetAttribute("Speed") or 10
-            if type(standard)~="number" or standard<1 or standard>40 then standard=running and 17 or 10 end
-            baseline=math.max(type(baseline)=="number" and baseline or 0,standard)
-        end
-        if type(baseline)=="number"and baseline>0 and baseline<=40 then
-            if slowHum~=hum then releaseSlow(false);slowHum=hum;slowOriginal=hum.WalkSpeed end
-            if slowApplied and hum.WalkSpeed~=slowApplied then slowOriginal=hum.WalkSpeed end
-            slowApplied=baseline
-            if hum.WalkSpeed<baseline then hum.WalkSpeed=baseline end
-            state.slowdownStatus="ordinary speed restored locally"
-        else state.slowdownStatus="waiting for ordinary speed sample"end
-    else releaseSlow(active and not hasSlow)end
+    if state.noSlowdown then watchSlowSignals() end
     if healSession then
         if player.Character~=healSession.char or not active or isKiller(player)
             or hum.MoveDirection.Magnitude>.05
@@ -5223,6 +5398,12 @@ state.diagnosticReport=function()
         report.character.requestedSpeed=state.godRequestedSpeed
     end
     report.slowdown=state.slowdownStatus
+    report.twistCharge=state.twistStatus
+    if camera then
+        report.camera.stretchPower=state.stretchPower
+        report.camera.horizontal=camera.CFrame.RightVector.Magnitude
+        report.camera.vertical=camera.CFrame.UpVector.Magnitude
+    end
     report.emotes=state.emoteDiagnostics and state.emoteDiagnostics()or nil
     report.healing={active=state.selfHealing or false,status=state.healInfo and state.healInfo.Text or nil,equipped={}}
     if char then for _,item in ipairs(char:GetChildren())do if item:IsA("Tool")then
@@ -5339,7 +5520,7 @@ local hints={
     [5976]="Hide the menu and drag the frame.",
 }
 local shortLabels={
-    [230]="CAMERA",[302]="FOV: 40–120",[456]="Stretch: 0.5–2",[616]="Radar radius, studs",
+    [230]="CAMERA",[302]="FOV: 40–120",[456]="Stretch: 0.25–3",[616]="Radar radius, studs",
     [920]="SCREEN AND MENU",[992]="Crosshair size",[1146]="Menu scale: 0.6–1.5",
     [1340]="DAGGER",[1412]="Parry distance: 2–25 studs",[1482]="Killer facing: -1 to 1",
     [1782]="Cooldown: 0.2–5 seconds",
