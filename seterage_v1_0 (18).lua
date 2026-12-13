@@ -62,7 +62,7 @@ local state = {
         stats=Color3.fromRGB(240,243,250),hiddenFov=Color3.fromRGB(100,220,255),
         parryFov=Color3.fromRGB(170,110,255),
     },
-    menuBind = Enum.KeyCode.RightShift, autoLoad = true, autoSave = true,
+    menuBind = Enum.KeyCode.RightShift, cursorBind = Enum.KeyCode.Y, autoLoad = true, autoSave = true,
     uiWidth = 900, uiHeight = 540, sideWidth = 128, uiTextScale = 1, uiRadius = 7,
     uiFont = "Gotham", uiTheme = "Graphite", showHints = true,
     uiAccentColor = Color3.fromRGB(139,92,246), menuX = 0.5, menuY = 0.5,
@@ -1041,6 +1041,7 @@ state.cleanup = function()
     if not state.alive then return end
     if state.flushConfig then pcall(state.flushConfig) end
     state.alive = false
+    if state.releaseCursor then pcall(state.releaseCursor) end
     if state.resetVaultObserver then pcall(state.resetVaultObserver)end
     if state.resetSpikeVault then pcall(state.resetSpikeVault)end
     if state.resetJerkTool then pcall(state.resetJerkTool)end
@@ -1585,6 +1586,7 @@ label("Cooldown: 0.2–5 seconds", 1782, 24)
 numberInput(1810, 0.2, 0.2, 5, function(v) state.parryCooldown = v end)
 label("Only known attack animations are supported.\nEquip a dagger and test in game.", 1852, 44)
 local function disableAll()
+    if state.releaseCursor then state.releaseCursor() end
     if state.resetSpikeVault then state.resetSpikeVault()end
     if state.resetJerkTool then state.resetJerkTool()end
     if state.resetUtilities then state.resetUtilities()end
@@ -1621,7 +1623,7 @@ connect(Input.InputBegan, function(input, processed)
         elseif input.KeyCode == Enum.KeyCode.Backspace then
             state.parryBind, waitingBind = Enum.KeyCode.Unknown, false
         elseif input.KeyCode ~= Enum.KeyCode.Unknown
-            and input.KeyCode ~= Enum.KeyCode.Space and input.KeyCode~=Enum.KeyCode.LeftShift and input.KeyCode~=state.emoteBind and input.KeyCode~=state.selfHealBind and input.KeyCode ~= state.menuBind and input.KeyCode ~= state.moonForwardBind and input.KeyCode ~= state.moonBackwardBind and input.KeyCode ~= state.hiddenBind
+            and input.KeyCode ~= Enum.KeyCode.Space and input.KeyCode~=Enum.KeyCode.LeftShift and input.KeyCode~=state.emoteBind and input.KeyCode~=state.selfHealBind and input.KeyCode ~= state.menuBind and input.KeyCode ~= state.moonForwardBind and input.KeyCode ~= state.moonBackwardBind and input.KeyCode ~= state.hiddenBind and input.KeyCode~=state.cursorBind
             and input.KeyCode.Name ~= state.parryInput then
             state.parryBind, waitingBind = input.KeyCode, false
         else
@@ -1654,7 +1656,7 @@ do
     label("Slide animation speed: 1–2.5×",1864,24)
     numberInput(1865,1.6,1,2.5,function(v) state.slideRate=v end)
     toggle("twistCharge","Instant Charge · Intro",1870)
-    label("Auto-hold aim at round start. Esc cancels. Keep sprint speed while aiming.",1871,44)
+    label("Auto-aim during intro. Release on full charge and check if it stays ready.",1871,44)
 
     local slideNames = {
         RunningSlideAnimation2=true, RunningSlideAnimationReversed2=true,
@@ -1780,17 +1782,20 @@ do
     local function itemStatus(tool)
         local ammo=tonumber(read(tool,{"Ammo","Bullets","ShotsLeft","AmmoCount"}) or "")
         if ammo and ammo<=0 then return "Empty" end
-        local ready=read(tool,{"Ready","IsReady","FullyCharged","IsCharged"})
-        local statusName=tostring(read(tool,{"ChargeState","Status","State"}) or ""):lower()
+        -- A usable tool can be Ready before its charge is full.
+        local ready=read(tool,{"FullyCharged","IsCharged"})
+        local chargeState=tostring(read(tool,{"ChargeState"}) or ""):lower()
+        local statusName=tostring(read(tool,{"Status","State"}) or ""):lower()
         if ready==false or statusName=="charging" or statusName=="cooldown" or statusName=="reloading"
             or statusName=="empty" or statusName=="not ready" then return "Not ready" end
-        if ready==true or statusName=="ready" then return "Ready" end
+        if chargeState=="charging" or chargeState=="uncharged" or chargeState=="idle" then return "Not ready" end
+        if ready==true or chargeState=="ready" or chargeState=="charged" or chargeState=="full" then return "Ready" end
         return "Status unavailable"
     end
     local storage=game:GetService("ReplicatedStorage")
     local right=Enum.UserInputType.MouseButton2
     local owned,focused,injecting=nil,true,false
-    local lastRunner
+    local lastRunner,verifying
     local pendingUntil,wasIntro,retries,nextTry=0,false,0,0
     local function inIntro()
         if storage:GetAttribute("RankedState")=="Intro" then return true end
@@ -1820,6 +1825,7 @@ do
     end
     local function cancelCharge()
         pendingUntil=0
+        verifying=nil
         stopCharge()
     end
     connect(Input.WindowFocusReleased,function() focused=false cancelCharge() end)
@@ -1840,13 +1846,17 @@ do
     local function updateCharge(char,tool,now)
         local intro=inIntro()
         if intro and not wasIntro then
+            verifying=nil
             pendingUntil=now+25
             retries,nextTry=0,0
         end
         wasIntro=intro
         local team=player.Team and player.Team.Name:lower()
-        if owned and (owned.tool~=tool or owned.char~=char or now-owned.start>30) then cancelCharge() end
+        if owned and (owned.tool~=tool or owned.char~=char) then cancelCharge() end
+        if verifying and (verifying.tool~=tool or verifying.char~=char) then verifying=nil end
         if not tool or (team~="survivor" and team~="survivors") then
+            verifying=nil
+            state.twistStatus=nil
             stopCharge()
             charge.Visible=false
             return
@@ -1854,14 +1864,19 @@ do
         charge.Visible=true
         local result=itemStatus(tool)
         local aim=char:GetAttribute("Aiming")
-        local blocked=not focused or (state.menuVisible and not collapsed) or state.capturingBind or Input:GetFocusedTextBox()
+        local blocked=state.freeCursor or not focused or (state.menuVisible and not collapsed) or state.capturingBind or Input:GetFocusedTextBox()
         local bind=player:GetAttribute("kb_item")
         local standard=not bind or bind=="" or bind=="MouseButton2"
         if blocked or not standard or result=="Empty" then
             if owned then cancelCharge() end
             state.twistAiming,state.twistRun,lastRunner=nil,nil,nil
         else
-            if owned and aim==true then owned.confirmed=true end
+            if owned and aim==true then owned.confirmed=owned.confirmed or now end
+            if owned and (result=="Ready" or now-(owned.confirmed or owned.start)>=3.2) then
+                pendingUntil=0
+                stopCharge()
+                verifying={tool=tool,char=char,released=now}
+            end
             if owned and aim~=true and result~="Ready" and (owned.confirmed or now-owned.start>0.6 and
                 (aim==false or (owned.intro and not intro))) then
                 local confirmed=owned.confirmed
@@ -1890,7 +1905,20 @@ do
                 state.twistAiming,state.twistRun=nil,nil
             end
         end
-        if result~="Empty" and result~="Ready" then
+        if verifying then
+            if result=="Empty" or (aim==true and now-verifying.released>0.5) then
+                verifying=nil
+            elseif now-verifying.released<0.25 or aim==true then
+                result="Checking charge"
+            elseif aim==false and result=="Ready" then
+                result="Ready · not aiming"
+            elseif result=="Not ready" then
+                result="Not retained"
+            else
+                result="Unconfirmed"
+            end
+        end
+        if not verifying and result~="Empty" and result~="Ready" then
             if not standard then result="Requires RMB bind"
             elseif aim==true then result="Aiming"
             elseif owned then result="Aim requested"
@@ -1907,7 +1935,7 @@ do
         if now<tickAt then return end
         tickAt=now+0.03
         if not state.twistCharge then
-            if owned or state.twistAiming then cancelCharge() end
+            if owned or verifying or state.twistAiming then cancelCharge() end
             wasIntro,pendingUntil=false,0
             charge.Visible=false
         end
@@ -2354,7 +2382,7 @@ connect(Input.InputBegan,function(input,processed)
         if input.KeyCode==Enum.KeyCode.Escape then state.capturingBind=nil
         elseif input.KeyCode==Enum.KeyCode.Backspace then
             state.hiddenBind=Enum.KeyCode.Unknown;state.capturingBind=nil
-        elseif input.KeyCode~=Enum.KeyCode.Unknown and input.KeyCode~=Enum.KeyCode.Space and input.KeyCode~=Enum.KeyCode.LeftShift and input.KeyCode~=state.emoteBind and input.KeyCode~=state.selfHealBind
+        elseif input.KeyCode~=Enum.KeyCode.Unknown and input.KeyCode~=Enum.KeyCode.Space and input.KeyCode~=Enum.KeyCode.LeftShift and input.KeyCode~=state.emoteBind and input.KeyCode~=state.selfHealBind and input.KeyCode~=state.cursorBind
             and input.KeyCode~=state.menuBind and input.KeyCode~=state.moonForwardBind and input.KeyCode~=state.moonBackwardBind and input.KeyCode~=state.parryBind
             and input.KeyCode.Name~=state.parryInput then
             state.hiddenBind=input.KeyCode;state.capturingBind=nil
@@ -2514,6 +2542,7 @@ local function exportConfig()
     for id,sound in pairs(state.customSounds)do settings.customSounds[id]={id=sound.id,volume=sound.volume,sources=listIds(sound.sources),mode=sound.mode,preset=sound.preset}end
     settings.collapsedGroups={};for id,closed in pairs(state.collapsedGroups)do settings.collapsedGroups[id]=closed end
     settings.menuBind=state.menuBind.Name
+    settings.cursorBind=state.cursorBind.Name
     settings.widgetPositions={}
     for id,position in pairs(state.widgetPositions)do settings.widgetPositions[id]={position[1],position[2]}end
     settings.espColors={}
@@ -2633,6 +2662,15 @@ local function validateConfig(text)
             assigned[code]=true
         end
     end
+    if source.cursorBind==nil then
+        -- Do not take Y away from another action in an older profile.
+        values.cursorBind=(assigned[Enum.KeyCode.Y] or values.parryInput=="Y") and Enum.KeyCode.Unknown or Enum.KeyCode.Y
+    else
+        values.cursorBind=checkedKey(source.cursorBind,true)
+        if values.cursorBind~=Enum.KeyCode.Unknown and (assigned[values.cursorBind] or values.cursorBind.Name==values.parryInput) then
+            error("Free cursor key is already in use")
+        end
+    end
     values.skillMode=source.skillMode or state.skillMode
     if values.skillMode~="Normal"and values.skillMode~="Perfect"then error("Invalid skill check mode")end
     values.espMeters={}
@@ -2713,7 +2751,7 @@ local function applyConfig(text)
     state.emoteId=values.emoteId;state.emoteLoop=values.emoteLoop;state.emoteName=values.emoteName;state.emoteBind=values.emoteBind;state.selfHealBind=values.selfHealBind
     state.skillMode=values.skillMode;state.customSounds=values.customSounds;state.soundOwnOnly=values.soundOwnOnly;state.collapsedGroups=values.collapsedGroups
     state.espColors=values.espColors;state.espMeters=values.espMeters;state.widgetPositions=values.widgetPositions
-    for _,field in ipairs({"menuBind","autoLoad","autoSave","showHints","uiFont","uiTheme","uiAccentColor"})do state[field]=values[field]end
+    for _,field in ipairs({"menuBind","cursorBind","autoLoad","autoSave","showHints","uiFont","uiTheme","uiAccentColor"})do state[field]=values[field]end
     state.parryBind=values.parryBind;state.hiddenBind=values.hiddenBind;state.crossColor=values.crossColor
     attackIds=values.attackIds;breakAnimationIds=values.breakAnimationIds
     -- Synchronize numeric control closures and visible values before enabling features.
@@ -3238,12 +3276,65 @@ connect(Input.InputBegan,function(input)
     local key=input.KeyCode
     if key==Enum.KeyCode.Escape then state.capturingBind=nil
     elseif key==Enum.KeyCode.Backspace then state.menuBind=Enum.KeyCode.Unknown;state.capturingBind=nil
-    elseif key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Space and key~=Enum.KeyCode.LeftShift and key~=state.emoteBind and key~=state.selfHealBind and key~=state.parryBind
+    elseif key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Space and key~=Enum.KeyCode.LeftShift and key~=state.emoteBind and key~=state.selfHealBind and key~=state.parryBind and key~=state.cursorBind
         and key~=state.hiddenBind and key~=state.moonForwardBind and key~=state.moonBackwardBind and key.Name~=state.parryInput then
         state.menuBind=key;state.capturingBind=nil
     else status.Text="Key is already in use."end
     redraw()
 end)
+local cursorButton
+do
+    local previousMode,previousIcon
+    local function showCursor()
+        if not state.alive or not state.freeCursor then return end
+        if Input.MouseBehavior~=Enum.MouseBehavior.Default then Input.MouseBehavior=Enum.MouseBehavior.Default end
+        if not Input.MouseIconEnabled then Input.MouseIconEnabled=true end
+    end
+    state.releaseCursor=function()
+        if not state.freeCursor then return end
+        state.freeCursor=false
+        RunService:UnbindFromRenderStep("VDHelperFreeCursor")
+        Input.MouseBehavior=previousMode
+        Input.MouseIconEnabled=previousIcon
+    end
+    local function toggleCursor()
+        if state.freeCursor then state.releaseCursor() return end
+        previousMode,previousIcon=Input.MouseBehavior,Input.MouseIconEnabled
+        state.freeCursor=true
+        showCursor()
+        RunService:BindToRenderStep("VDHelperFreeCursor",Enum.RenderPriority.Last.Value+2,showCursor)
+    end
+    cursorButton=button("Free Cursor: "..bindLabel(state.cursorBind),5037,function()
+        waitingBind=false
+        bindButton.Text="Auto Parry Bind: "..bindLabel(state.parryBind)
+        state.capturingBind="cursor"
+        redraw()
+    end)
+    connect(Input.InputBegan,function(input,processed)
+        if not state.alive or input.UserInputType~=Enum.UserInputType.Keyboard or Input:GetFocusedTextBox() then return end
+        local key=input.KeyCode
+        if state.capturingBind=="cursor" then
+            if key==Enum.KeyCode.Backspace then
+                state.releaseCursor()
+                state.cursorBind=Enum.KeyCode.Unknown
+            elseif key~=Enum.KeyCode.Escape then
+                if key==Enum.KeyCode.Unknown or key==Enum.KeyCode.Space or key==Enum.KeyCode.LeftShift
+                    or key==state.menuBind or key==state.parryBind or key==state.hiddenBind or key==state.emoteBind
+                    or key==state.selfHealBind or key==state.moonForwardBind or key==state.moonBackwardBind
+                    or key.Name==state.parryInput then
+                    status.Text="Key is already in use."
+                    return
+                end
+                state.cursorBind=key
+            end
+            state.capturingBind=nil
+            redraw()
+        elseif not processed and not state.capturingBind and not state.dropdownOpen
+            and key~=Enum.KeyCode.Unknown and key==state.cursorBind then
+            toggleCursor()
+        end
+    end)
+end
 option("autoLoad","Auto Load",5078)
 option("autoSave","Auto Save",5120)
 button("Save Config to File",5162,function()
@@ -3278,6 +3369,7 @@ state.fileInfo=fileInfo
 state.uiOptions=options
 state.refreshUiOptions=function()
     if state.capturingBind~="menu"then menuBindButton.Text="Menu Key: "..bindLabel(state.menuBind)end
+    cursorButton.Text=state.capturingBind=="cursor" and "Press a key · Backspace clears · Esc cancels" or "Free Cursor: "..bindLabel(state.cursorBind)
     fontButton.Text="Font: "..state.uiFont
     themeButton.Text="Theme: "..state.uiTheme
     for field,entry in pairs(options)do
@@ -4011,7 +4103,7 @@ connect(Input.InputBegan,function(input,processed)
         local other=capture=="moonForward"and state.moonBackwardBind or state.moonForwardBind
         if key==Enum.KeyCode.Escape then state.capturingBind=nil
         elseif key==Enum.KeyCode.Backspace then state[capture.."Bind"]=Enum.KeyCode.Unknown;state.capturingBind=nil
-        elseif key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Space and key~=Enum.KeyCode.LeftShift and key~=state.emoteBind and key~=state.selfHealBind and key~=state.menuBind and key~=state.parryBind
+        elseif key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Space and key~=Enum.KeyCode.LeftShift and key~=state.emoteBind and key~=state.selfHealBind and key~=state.menuBind and key~=state.parryBind and key~=state.cursorBind
             and key~=state.hiddenBind and key~=other and key.Name~=state.parryInput then
             state[capture.."Bind"]=key;state.capturingBind=nil
         else status.Text="Key is already in use."end
@@ -4305,7 +4397,7 @@ connect(Input.InputBegan,function(input,processed)
         if code==Enum.KeyCode.Escape then state.capturingBind=nil
         elseif code==Enum.KeyCode.Backspace then state.emoteBind=Enum.KeyCode.Unknown;state.capturingBind=nil
         elseif code~=Enum.KeyCode.Unknown and code~=Enum.KeyCode.Space and code~=Enum.KeyCode.LeftShift
-            and code~=state.menuBind and code~=state.parryBind and code~=state.hiddenBind and code~=state.selfHealBind
+            and code~=state.menuBind and code~=state.parryBind and code~=state.hiddenBind and code~=state.selfHealBind and code~=state.cursorBind
             and code~=state.moonForwardBind and code~=state.moonBackwardBind and code.Name~=state.parryInput then
             state.emoteBind=code;state.capturingBind=nil
         else status.Text="Key is already in use."end
@@ -5221,7 +5313,7 @@ connect(Input.InputBegan,function(input,processed)
         if key==Enum.KeyCode.Escape then state.capturingBind=nil
         elseif key==Enum.KeyCode.Backspace then state.selfHealBind=Enum.KeyCode.Unknown;state.capturingBind=nil
         elseif key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Space and key~=Enum.KeyCode.LeftShift
-            and key~=state.menuBind and key~=state.parryBind and key~=state.hiddenBind
+            and key~=state.menuBind and key~=state.parryBind and key~=state.hiddenBind and key~=state.cursorBind
             and key~=state.moonForwardBind and key~=state.moonBackwardBind and key~=state.emoteBind
             and key.Name~=state.parryInput then
             state.selfHealBind=key;state.capturingBind=nil
@@ -5627,7 +5719,7 @@ local function groupFor(section,y)
     if y>=9300 then return "emotes","Emotes",7 end
     if y>=5890 and y<6000 then return "hudLayout","Widgets",4 end
     if(y>=3154 and y<=3555)or(y>=5078 and y<=5204)then return "profiles","Config",3 end
-    if y==3496 or y==5036 then return "binds","Keybinds",2 end
+    if y==3496 or y==5036 or y==5037 then return "binds","Keybinds",2 end
     if y>=2628 and y<=2670 then return "cosmetic","Character",5 end
     if y==1980 or y==2024 or y==3560 then return "actions","Controls",6 end
     return "appearance","Appearance",1
