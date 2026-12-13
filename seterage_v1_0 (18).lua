@@ -46,7 +46,7 @@ local state = {
     moonForward=false,moonBackward=false,moonForwardBind=Enum.KeyCode.Unknown,moonBackwardBind=Enum.KeyCode.Unknown,
     emoteId="507770239",emoteLoop=false,emoteName="Wave",emoteBind=Enum.KeyCode.Unknown,
     noSlowdown=false,selfHealBind=Enum.KeyCode.Unknown,fullbright=false,killerWarn=false,antiAfk=false,maxZoom=false,
-    espMeters={generators=true,pumpkins=true,windows=true,pallets=true,hooks=true,killerDistance=true,survivorDistance=true,killerHighlight=false},
+    espMeters={generators=true,windows=true,pallets=true,hooks=true,killerDistance=true,survivorDistance=true,killerHighlight=false},
     perf={worldProcessed=0,worldMaxBatch=0,skillSnapshots=0},
     autoRunPC=false,autoRunMobile=false,profileName="Default",profiles={},
     skillMode = "Perfect",
@@ -55,7 +55,7 @@ local state = {
     customSounds = {dagger={id="",volume=1,sources={},mode="BuiltIn",preset="Ping"},shot={id="",volume=1,sources={},mode="BuiltIn",preset="Ping"},misfire={id="",volume=1,sources={},mode="BuiltIn",preset="Ping"}},
     widgetPositions = {}, draggingWidget=false,
     espColors = {
-        generators=Color3.fromRGB(255,220,80),pumpkins=Color3.fromRGB(255,145,45),
+        generators=Color3.fromRGB(255,220,80),
         windows=Color3.fromRGB(70,220,255),pallets=Color3.fromRGB(100,240,130),hooks=Color3.fromRGB(245,110,145),
         killerHighlight=Color3.fromRGB(255,70,90),killerDistance=Color3.fromRGB(255,90,100),
         survivorDistance=Color3.fromRGB(100,190,255),perks=Color3.fromRGB(240,243,250),
@@ -67,7 +67,7 @@ local state = {
     uiFont = "Gotham", uiTheme = "Graphite", showHints = true,
     uiAccentColor = Color3.fromRGB(139,92,246), menuX = 0.5, menuY = 0.5,
 
-    espGenerators = false, espPumpkins = false, espWindows = false, espPallets = false, espHooks=false, espAllObjects=false,
+    espGenerators = false, espWindows = false, espPallets = false, espHooks=false, espAllObjects=false,
     espLabelsBelow=false,espGeneratorState=false,espPlayerState=false,
     killerDistance = false, survivorDistance = false, espRange = 500,
 
@@ -596,8 +596,8 @@ local function toggle(field, text, y)
         item.BackgroundColor3 = state[field] and Color3.fromRGB(42, 104, 84)
             or Color3.fromRGB(45, 53, 71)
         if field == "esp" then refreshESP() end
-        if (field == "fov" or field == "stretch") and not state[field] then
-            restoreCamera(field)
+        if (field == "fov" or field == "stretch") and state.updateCamera then
+            state.updateCamera()
         end
         if field == "perks" then updateOverlays() end
         status.Text = "Settings applied."
@@ -607,76 +607,152 @@ local function toggle(field, text, y)
 end
 toggle("autoSkill", "Auto Generator", 96)
 label("Automatically attempts perfect skill checks.", 182, 40)
-
--- Native projection plus an explicit legacy matrix path; camera writes run last.
-local cameraOriginals=setmetatable({},{__mode="k"})
-local function clearMatrix(cam,saved)
-    if saved.matrix and cam.CFrame==saved.matrix then cam.CFrame=saved.base end
-    saved.matrix,saved.base=nil,nil
-end
-restoreCamera=function(field)
-    for cam,saved in pairs(cameraOriginals)do pcall(function()
-        if not field or field=="fov"then if saved.fov~=nil then cam.FieldOfView=saved.fov;saved.fov=nil end end
-        if not field or field=="stretch"then
-            clearMatrix(cam,saved)
-            if saved.mode~=nil then
-                if saved.stretch~=nil then pcall(function()cam.ViewStretch=saved.stretch end)end
-                cam.FieldOfViewMode=saved.mode;saved.mode,saved.stretch=nil,nil
-            end
+-- Keep a single set of projection overrides on the active camera.
+local updateCamera
+do
+    local cam, saved, listeners
+    local applying, preparing = false, false
+    local vertical = Enum.FieldOfViewMode.Vertical
+    local function clearMatrix()
+        if not saved.matrix then return end
+        local current = cam.CFrame
+        if current == saved.matrix then
+            cam.CFrame = saved.base
+        elseif current.Rotation == saved.matrix.Rotation then
+            -- Preserve translation applied after the last render pass.
+            cam.CFrame = CFrame.new(current.Position) * saved.base.Rotation
         end
-    end)end
-end
-local unsupportedCamera,unsupportedUntil=nil,0
-local function updateCamera()
-    if not state.alive then return end
-    local cam=Workspace.CurrentCamera;if not cam then return end
-    -- Cameras replaced during respawn must not keep our projection override.
-    for old,saved in pairs(cameraOriginals)do if old~=cam then
-        pcall(function()clearMatrix(old,saved);if saved.fov then old.FieldOfView=saved.fov end
-            if saved.stretch then old.ViewStretch=saved.stretch end;if saved.mode then old.FieldOfViewMode=saved.mode end end)
-        cameraOriginals[old]=nil
-    end end
-    if not(state.fov or state.stretch)then return end
-    local saved=cameraOriginals[cam];if not saved then saved={};cameraOriginals[cam]=saved end
-    clearMatrix(cam,saved)
-    if state.fov then if saved.fov==nil then saved.fov=cam.FieldOfView end;cam.FieldOfView=state.targetFov end
-    if not state.stretch then return end
-    local view=cam.ViewportSize;if view.X<=0 or view.Y<=0 then return end
-    local target=state.aspect=="4:3"and 4/3 or(state.aspect=="16:10"and 16/10 or nil)
-    local ratio=math.clamp(target and(view.X/view.Y)/target or state.stretchPower,0.5,2)
-    local nativeOk=false
-    if state.stretchMode~="Matrix"and(unsupportedCamera~=cam or os.clock()>=unsupportedUntil)then
-        nativeOk=pcall(function()
-            local old=cam.ViewStretch;if type(old)~="number"then error("ViewStretch unavailable")end
-            if saved.mode==nil then saved.mode=cam.FieldOfViewMode;saved.stretch=old end
-            cam.FieldOfViewMode=Enum.FieldOfViewMode.Vertical;cam.ViewStretch=ratio
-            if math.abs(cam.ViewStretch-ratio)>0.001 then error("ViewStretch write rejected")end
-        end)
-        if not nativeOk then unsupportedCamera=cam;unsupportedUntil=os.clock()+2 end
+        saved.matrix, saved.base = nil, nil
     end
-    if nativeOk then state.cameraAdapter="Native";return end
-    if state.stretchMode=="Native"then state.cameraAdapter="Unsupported";status.Text="Native stretch unavailable. Select Matrix.";return end
-    if saved.mode==nil then saved.mode=cam.FieldOfViewMode end
-    pcall(function()if saved.stretch~=nil then cam.ViewStretch=saved.stretch end end)
-    cam.FieldOfViewMode=Enum.FieldOfViewMode.Vertical
-    local ok=pcall(function()
-        local base=cam.CFrame
-        local scaleX=1/ratio
-        local distortion=CFrame.new(0,0,0,scaleX,0,0,0,1,0,0,0,1)
-        cam.CFrame=base*distortion
-        if math.abs(cam.CFrame.RightVector.Magnitude-scaleX)>.01 then
-            cam.CFrame=base;error("Camera matrix not retained")
+
+    local function release()
+        if not cam then return end
+        for _, link in ipairs(listeners) do link:Disconnect() end
+        pcall(clearMatrix)
+        if saved.stretch ~= nil then pcall(function() cam.ViewStretch = saved.stretch end) end
+        pcall(function() cam.FieldOfViewMode = saved.mode end)
+        if saved.fov ~= nil then pcall(function() cam.FieldOfView = saved.fov end) end
+        cam, saved, listeners = nil, nil, nil
+        state.cameraAdapter = nil
+    end
+
+    local function attach(current)
+        cam = current
+        saved = {mode = cam.FieldOfViewMode}
+        listeners = {}
+        local function listen(property)
+            local signal = cam:GetPropertyChangedSignal(property)
+            listeners[#listeners+1] = signal:Connect(function()
+                if applying or not state.alive or cam ~= current then return end
+                if property == "CFrame" then
+                    if preparing or not saved.matrix or cam.CFrame == saved.matrix then return end
+                elseif property == "FieldOfView" then
+                    if not state.fov or math.abs(cam.FieldOfView-state.targetFov)<0.001 then return end
+                elseif property == "ViewStretch" then
+                    if not saved.native or not state.stretch or math.abs(cam.ViewStretch-saved.ratio)<0.0001 then return end
+                elseif property == "FieldOfViewMode" and cam.FieldOfViewMode == vertical then
+                    return
+                end
+                updateCamera()
+            end)
         end
-        saved.base=base;saved.matrix=cam.CFrame
+        listen("FieldOfView")
+        listen("FieldOfViewMode")
+        listen("ViewportSize")
+        listen("CFrame")
+        pcall(listen,"ViewStretch")
+    end
+
+    local function resetStretch()
+        clearMatrix()
+        if saved.stretch ~= nil then pcall(function() cam.ViewStretch = saved.stretch end) end
+        saved.stretch, saved.native, saved.ratio, saved.method = nil, nil, nil, nil
+        state.cameraAdapter = nil
+    end
+
+    local function applyProjection()
+        local current = Workspace.CurrentCamera
+        if cam ~= current or not (state.fov or state.stretch) then release() end
+        if not current or not (state.fov or state.stretch) then return end
+        if not cam then attach(current) end
+        if state.fov and saved.fov == nil then saved.fov = cam.FieldOfView end
+        if cam.FieldOfViewMode ~= vertical then cam.FieldOfViewMode = vertical end
+        if state.fov then
+            if math.abs(cam.FieldOfView-state.targetFov) >= 0.001 then cam.FieldOfView = state.targetFov end
+        elseif saved.fov ~= nil then
+            cam.FieldOfView = saved.fov
+            saved.fov = nil
+        end
+        if not state.stretch then
+            if saved.method then resetStretch() end
+            return
+        end
+        local view = cam.ViewportSize
+        if view.X<=0 or view.Y<=0 then return end
+        local target = state.aspect=="4:3" and 4/3 or (state.aspect=="16:10" and 16/10 or nil)
+        local ratio = math.clamp(target and (view.X/view.Y)/target or state.stretchPower,0.5,2)
+        if saved.method~=state.stretchMode or saved.ratio~=ratio then
+            resetStretch()
+            saved.method, saved.ratio = state.stretchMode, ratio
+            saved.native = state.stretchMode~="Matrix"
+        end
+        if saved.native then
+            local ok = pcall(function()
+                local value = cam.ViewStretch
+                if type(value)~="number" then error("No native stretch") end
+                if saved.stretch==nil then saved.stretch=value end
+                if math.abs(value-ratio)>=0.0001 then cam.ViewStretch=ratio end
+                if math.abs(cam.ViewStretch-ratio)>=0.0001 then error("Stretch clamped") end
+            end)
+            if ok then state.cameraAdapter="Native" return end
+            saved.native=false
+            if saved.stretch~=nil then pcall(function() cam.ViewStretch=saved.stretch end) end
+        end
+        if state.stretchMode=="Native" then
+            if state.cameraAdapter~="Unsupported" then status.Text="Native stretch unavailable. Select Auto." end
+            state.cameraAdapter="Unsupported"
+            return
+        end
+        if preparing or (saved.matrix and cam.CFrame==saved.matrix) then return end
+        clearMatrix()
+        if math.abs(ratio-1)<0.0001 then state.cameraAdapter="Matrix" return end
+        local base = cam.CFrame
+        local scaleX = 1/ratio
+        local x = base.RightVector
+        if x.Magnitude<0.0001 then return end
+        -- Replace the horizontal scale rather than multiplying it on every write.
+        local factor = scaleX/x.Magnitude
+        cam.CFrame = base * CFrame.new(0,0,0,factor,0,0,0,1,0,0,0,1)
+        local result = cam.CFrame
+        if math.abs(result.RightVector.Magnitude-scaleX)>0.001 then
+            cam.CFrame=base
+            if state.cameraAdapter~="Unsupported" then status.Text="Matrix stretch unavailable. Select Auto." end
+            state.cameraAdapter="Unsupported"
+            return
+        end
+        saved.base,saved.matrix=base,result
+        state.cameraAdapter="Matrix"
+    end
+
+    updateCamera=function()
+        if applying or not state.alive then return end
+        applying=true
+        local ok=pcall(applyProjection)
+        applying=false
+        if not ok then state.cameraAdapter="Unsupported" end
+    end
+    restoreCamera=release
+    state.updateCamera=updateCamera
+    connect(Workspace:GetPropertyChangedSignal("CurrentCamera"),updateCamera)
+    RunService:BindToRenderStep("VDHelperCameraPrepare",Enum.RenderPriority.Camera.Value-1,function()
+        preparing=true
+        if saved and saved.matrix then pcall(clearMatrix) end
     end)
-    state.cameraAdapter=ok and "Matrix"or "Unsupported"
-    if not ok then restoreCamera("stretch");status.Text="Stretch unavailable in this client."end
+    RunService:BindToRenderStep("VDHelperCamera02",Enum.RenderPriority.Last.Value+1,function()
+        preparing=false
+        updateCamera()
+    end)
 end
-state.updateCamera=updateCamera
-RunService:BindToRenderStep("VDHelperCameraPrepare",Enum.RenderPriority.Camera.Value-1,function()
-    for cam,saved in pairs(cameraOriginals)do if saved.matrix then pcall(function()clearMatrix(cam,saved)end)end end
-end)
-RunService:BindToRenderStep("VDHelperCamera02",Enum.RenderPriority.Last.Value+1,updateCamera)
 
 local numericControls, textControls = {}, {}
 local activeSlider
@@ -740,7 +816,7 @@ numberInput(330, 90, 40, 120, function(v) state.targetFov = v; updateCamera() en
 toggle("stretch", "Stretch", 372)
 do
 local choice=state.dropdown(373,"Method",function()return {{value="Auto",label="Auto"},{value="Native",label="Native"},{value="Matrix",label="Matrix"}}end,
-    function()return state.stretchMode end,function(value)restoreCamera("stretch");unsupportedCamera=nil;state.stretchMode=value;updateCamera()end,"stretchMode")
+    function()return state.stretchMode end,function(value)state.stretchMode=value;updateCamera()end,"stretchMode")
 state.refreshStretchUI=function()choice:refresh()end
 end
 local presetButton
@@ -748,14 +824,12 @@ presetButton = button("Preset: custom", 414, function()
     state.aspect = state.aspect == "custom" and "4:3"
         or state.aspect == "4:3" and "16:10" or "custom"
     presetButton.Text = "Preset: " .. (state.aspect == "custom" and "custom" or state.aspect)
-    unsupportedCamera = nil
     updateCamera()
 end)
 label("Custom strength: 0.5–2.0; 1 is normal", 456, 24)
 numberInput(484, 1.2, 0.5, 2, function(v)
     state.stretchPower, state.aspect = v, "custom"
     presetButton.Text = "Preset: custom"
-    unsupportedCamera = nil
     updateCamera()
 end)
 label("Presets simulate stretched 4:3 and 16:10.\nUI and screen resolution are unchanged.", 522, 38)
@@ -2532,7 +2606,6 @@ local function applyConfig(text)
     bindButton.Text="Auto Parry Bind: "..bindLabel(state.parryBind)
     presetButton.Text="Preset: "..(state.aspect=="custom"and "custom"or state.aspect)
     if textControls[2350]then textControls[2350].sync(table.concat(listIds(breakAnimationIds),","))end
-    unsupportedCamera=nil
     updateCamera();refreshESP();updateOverlays();applyExtras();refreshExtensions()
     if state.refreshAvatarUI then state.refreshAvatarUI()end
     if state.refreshTrapUI then state.refreshTrapUI()end
@@ -2589,7 +2662,6 @@ end
 do
 local profiles = {
     generators={field="espGenerators", title="Generator", color=Color3.fromRGB(255,220,80)},
-    pumpkins={field="espPumpkins", title="Pumpkin", color=Color3.fromRGB(255,145,45)},
     windows={field="espWindows", title="Window", color=Color3.fromRGB(70,220,255)},
     pallets={field="espPallets", title="Pallet", color=Color3.fromRGB(100,240,130)},
     hooks={field="espHooks",title="Hook",color=Color3.fromRGB(245,110,145)},
@@ -2618,7 +2690,6 @@ local function classify(item)
     local name=cleanName(item.Name)
     local kind=cleanName(item:GetAttribute("ObjectType")or item:GetAttribute("InteractionType")or "")
     if name:match("^generator%d*$")or name:match("^gen%d+$")or kind=="generator"then return "generators"end
-    if name:match("^pumpkin%d*$")or name:match("^eventpumpkin%d*$")then return "pumpkins"end
     if name:match("^pallet%d*$")or name=="palletwrong"or name=="droppedpallet"or kind=="pallet"then return "pallets"end
     if name:match("^hook%d*$")or name=="meathook"or name=="sacrificehook"or name=="hangingspot"or kind=="hook"or tagged(item,"Hook")then return "hooks"end
     -- VD reports actual vaults under Map/resources/Windows. Generic "Window"
@@ -2877,7 +2948,6 @@ local function showMark(mark,name,distance,kind,object)
 end
 label("MAP OBJECTS",4000,24)
 toggle("espGenerators","Generator ESP",4034)
-toggle("espPumpkins","Pumpkin ESP",4076)
 toggle("espWindows","Window ESP",4118)
 toggle("espPallets","Pallet ESP",4160)
 toggle("espHooks","Hook ESP",4180)
@@ -2887,7 +2957,7 @@ toggle("espGeneratorState","Generator State",4035.7)
 toggle("espPlayerState","Player State",4245.7)
 toggle("espLabelsBelow","Labels Below",4260)
 state.metricOptions={}
-for _,entry in ipairs({{"generators",4035.5},{"pumpkins",4077.5},{"windows",4119.5},{"pallets",4161.5},{"hooks",4181.5},
+for _,entry in ipairs({{"generators",4035.5},{"windows",4119.5},{"pallets",4161.5},{"hooks",4181.5},
     {"killerDistance",4203.5},{"survivorDistance",4245.5}})do
     local id=entry[1]
     local b=button("Show Distance",entry[2],function()
@@ -2913,7 +2983,7 @@ local function updateWorldEsp()
     local myHum=player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     local camera=Workspace.CurrentCamera
     local origin=(camera and camera.CFrame.Position)or(root and myHum and myHum.Health>0 and root.Position)
-    local counts={generators=0,pumpkins=0,windows=0,pallets=0,hooks=0}
+    local counts={generators=0,windows=0,pallets=0,hooks=0}
     local keep={}
     if anyObjects and origin then
         for item,kind in pairs(candidates) do
@@ -3007,7 +3077,7 @@ local function updateWorldEsp()
         end
     end
     for who,mark in pairs(playerMarks)do if not keepPlayers[who]then destroyMark(mark);playerMarks[who]=nil end end
-    objectInfo.Text=anyObjects and string.format("Generators %d · pumpkins %d\nWindows %d · pallets %d · hooks %d",counts.generators,counts.pumpkins,counts.windows,counts.pallets,counts.hooks)
+    objectInfo.Text=anyObjects and string.format("Generators %d · windows %d\nPallets %d · hooks %d",counts.generators,counts.windows,counts.pallets,counts.hooks)
         or "Object ESP disabled."
 end
 local espElapsed=0
@@ -3279,7 +3349,7 @@ end
 do
 local specs={
     {"killerHighlight","Highlight Color",53},{"generators","Generator Color",4035},
-    {"hooks","Hook Color",4181},{"pumpkins","Pumpkin Color",4077},{"windows","Window Color",4119},{"pallets","Pallet Color",4161},
+    {"hooks","Hook Color",4181},{"windows","Window Color",4119},{"pallets","Pallet Color",4161},
     {"killerDistance","Killer Distance Color",4203},{"survivorDistance","Survivor Distance Color",4245},
     {"stats","FPS / Ping Color",1105},
     {"hiddenFov","M2 FOV Color",2758},{"parryFov","Dagger Radius Color",1372},
