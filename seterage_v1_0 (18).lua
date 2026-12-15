@@ -1861,28 +1861,50 @@ do
         state.twistStatus=nil
     end
     local function maskTrack(data,track)
-        if not owned or owned.tool~=data.tool or not track.IsPlaying then return end
+        local hold=owned
+        if not hold or hold.tool~=data.tool or not track.IsPlaying then return end
         local anim=track.Animation
         if not anim then return end
         local id=anim.AnimationId:match("%d+")
         local name=normalized(anim.Name)
-        if not (id and data.ids[id]) and not (aimName(name) and
-            (anim:IsDescendantOf(data.tool) or name=="aim" or name=="aimanimation" or name=="aimidle"
-                or name:find("pistol",1,true) or name:find("twist",1,true)
-                or name:find("gun",1,true) or name:find("revolver",1,true))) then return end
+        local label=normalized(track.Name or "")
+        local known=(id and data.ids[id]) or data.hidden[track]
+        if not known then
+            local function matches(value)
+                return aimName(value) and (anim:IsDescendantOf(data.tool)
+                    or value:sub(1,3)=="aim" or value:find("pistol",1,true)
+                    or value:find("twist",1,true) or value:find("gun",1,true)
+                    or value:find("revolver",1,true))
+            end
+            known=matches(name) or matches(label)
+        end
+        if not known then
+            -- Only consider anonymous action tracks that started with this hold.
+            if hold.before[track] or (name~="animation" and name~="") or
+                (label~="animation" and label~="" and label~="animationtrack") then return end
+            if not track.Priority.Name:match("^Action") then return end
+            if os.clock()-hold.start<=0.45 then hold.candidates[track]=true end
+            if not hold.candidates[track] or data.char:GetAttribute("Aiming")~=true then return end
+        end
         if track.WeightTarget>0.001 then
             data.hidden[track]=track.WeightTarget
             track:AdjustWeight(0.0001,0)
         end
     end
-    local function maskPose(data)
-        if not owned then return end
+    local function bindAnimator(data)
         local hum=data.char:FindFirstChildOfClass("Humanoid")
         local animator=hum and hum:FindFirstChildOfClass("Animator")
         if animator and animator~=data.animator then
             data.animator=animator
-            table.insert(data.links,animator.AnimationPlayed:Connect(function(track) maskTrack(data,track) end))
+            table.insert(data.links,animator.AnimationPlayed:Connect(function(track)
+                if session==data and data.animator==animator then maskTrack(data,track) end
+            end))
         end
+        return animator
+    end
+    local function maskPose(data)
+        if not owned then return end
+        local animator=bindAnimator(data)
         if animator then
             for _,track in ipairs(animator:GetPlayingAnimationTracks()) do maskTrack(data,track) end
         end
@@ -1897,6 +1919,7 @@ do
         clearSession()
         local data={tool=tool,char=char,hidden={},sights={},reticles={},links={},ids={},heard=-math.huge}
         session=data
+        state.twistSample=nil
         local function sight(node)
             if not node:IsA("GuiObject") then return end
             local name=normalized(node.Name)
@@ -1975,9 +1998,34 @@ do
             session.paused=true
             cancelCharge()
         end
-        if state.twistRun and input.KeyCode.Name==(player:GetAttribute("kb_sprint") or "LeftShift") then
-            state.twistRun=nil
+        if state.twistAiming==session.char and player:GetAttribute("runtoggle")==true
+            and not Input:GetFocusedTextBox() and input.KeyCode.Name==(player:GetAttribute("kb_sprint") or "LeftShift") then
+            state.twistRun=state.twistRun~=session.char and session.char or nil
         end
+    end)
+    -- Keep the last active sample available when opening Settings ends the hold.
+    local function sampleCharge(data,now)
+        if not owned or now<(data.nextSample or 0) then return end
+        data.nextSample=now+0.2
+        local char=data.char
+        local hum=char:FindFirstChildOfClass("Humanoid")
+        local root=char:FindFirstChild("HumanoidRootPart")
+        local sample={aiming=char:GetAttribute("Aiming"),sprint=char:GetAttribute("Sprinting"),
+            speed=hum and hum.WalkSpeed,reason=state.slowdownStatus,action=root and root:HasTag("doing action"),
+            locked=char:GetAttribute("MovementLocked"),tracks={}}
+        if data.animator then
+            for _,track in ipairs(data.animator:GetPlayingAnimationTracks()) do
+                local anim=track.Animation
+                if anim then
+                    table.insert(sample.tracks,{id=anim.AnimationId,name=anim.Name,track=track.Name,
+                        priority=track.Priority.Name,hidden=data.hidden[track]~=nil,weight=track.WeightCurrent})
+                end
+            end
+        end
+        state.twistSample=sample
+    end
+    connect(RunService.PreAnimation,function()
+        if owned and session and state.alive and state.twistCharge then maskPose(session) end
     end)
     local function updateCharge(char,tool,now)
         if session and (session.tool~=tool or session.char~=char) then
@@ -2017,13 +2065,24 @@ do
             end
             if not owned and not held and aim~=true and kind~="full" and now>=(data.retryAt or 0)
                 and virtualInput and Input.MouseEnabled then
-                lastRunner=char:GetAttribute("Sprinting")==true and char or nil
-                if sendAim(true) then
-                    owned={tool=tool,char=char,start=now}
+                local hum=char:FindFirstChildOfClass("Humanoid")
+                lastRunner=(char:GetAttribute("Sprinting")==true or (hum and hum.WalkSpeed>=16.5)) and char or nil
+                local animator=bindAnimator(data)
+                local before={}
+                if animator then
+                    for _,track in ipairs(animator:GetPlayingAnimationTracks()) do before[track]=true end
+                end
+                owned={tool=tool,char=char,start=now,before=before,candidates={}}
+                if not sendAim(true) then
+                    owned=nil
+                    restorePose(data)
                 end
                 data.retryAt=now+1
             end
-            if owned then maskPose(data) end
+            if owned then
+                maskPose(data)
+                sampleCharge(data,now)
+            end
             if aim==true or held or owned then
                 if state.twistAiming~=char then
                     state.twistRun=player:GetAttribute("runtoggle")==true and lastRunner==char and char or nil
@@ -5326,18 +5385,21 @@ local function busyForSpeed(char,hum,aim)
         or action:GetAttribute("isDroppingPallet") or action:GetAttribute("isHealing")
         or action:GetAttribute("isRepairing")) then return true end
     local root=char:FindFirstChild("HumanoidRootPart")
-    if not root or root.Anchored or root:HasTag("doing action") or hum.Sit or hum.PlatformStand then return true end
+    if not root or root.Anchored or hum.Sit or hum.PlatformStand then return true end
+    if root:HasTag("doing action") and not (aim and char:GetAttribute("Aiming")==true) then return true end
     if state.selfHealing or hum.Health<=50 or char:GetAttribute("Crouchingser")==true then return true end
     if not aim and (boolFlag(char,"UsingItem") or boolFlag(char,"Aiming")) then return true end
     return anyFlag(char,hum,{"Hooked","IsHooked","Carried","IsCarried","BeingCarried","Stunned","IsStunned",
         "Frozen","Repairing","Healing","Vaulting","IsVaulting","Attacking","Crouching","MovementLocked","Rooted"})
+        or (aim and anyFlag(char,hum,{"IsUnhooking","Chained","IsSliding","IsDroppingPallet"}))
 end
 local function speedTarget(char,hum,now)
     if hum.WalkSpeed<=0 or state.isDowned(char) or isKiller(player) then return nil,"locked" end
     local team=player.Team and player.Team.Name:lower()
     if team~="survivor" and team~="survivors" then return nil,"outside round" end
     local aim=state.twistCharge and state.twistAiming==char
-    local running=sprinting(char,hum) or (aim and state.twistRun==char)
+    local running=sprinting(char,hum) or (aim and (state.twistRun==char
+        or (state.autoRunPC and Input.KeyboardEnabled and not Input:GetFocusedTextBox() and hum.MoveDirection.Magnitude>0.05)))
     local normal=running and 17 or 10
     local cap=char:GetAttribute("PaceCap")
     local walk=char:GetAttribute("walkboost")
@@ -5389,6 +5451,28 @@ local function updateMovement()
     end
 end
 connect(RunService.PreSimulation,updateMovement)
+-- The game's Heartbeat can lower WalkSpeed after PreSimulation and before ground movement.
+local watchedHum,speedLink
+local function watchAimSpeed(hum)
+    if watchedHum==hum then return end
+    if speedLink then speedLink:Disconnect() speedLink=nil end
+    watchedHum=hum
+    if not hum then return end
+    speedLink=hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        if watchedHum~=hum or not state.alive or not state.twistCharge
+            or not state.twistAiming or state.twistAiming~=player.Character
+            or hum.Parent~=state.twistAiming or hum.WalkSpeed<=0 then return end
+        local target=speedTarget(state.twistAiming,hum,os.clock())
+        if target and hum.WalkSpeed<target then
+            slowHum,slowOriginal,slowApplied=hum,hum.WalkSpeed,target
+            hum.WalkSpeed=target
+        end
+    end)
+end
+connect(RunService.Heartbeat,function()
+    local char=state.alive and state.twistCharge and state.twistAiming
+    watchAimSpeed(char and char:FindFirstChildOfClass("Humanoid") or nil)
+end)
 local function stopHealing()
     local session=healSession;healSession=nil;state.selfHealing=false
     if session then pcall(function()
@@ -5396,7 +5480,7 @@ local function stopHealing()
     end)end
 end
 state.stopSelfHeal=stopHealing
-state.resetSurvival=function()releaseSlow(false);stopHealing()end
+state.resetSurvival=function()watchAimSpeed(nil);releaseSlow(false);stopHealing()end
 local function injured(char,hum)
     return not state.isDowned(char)and hum.Health>50 and hum.Health<95 and hum.Health<hum.MaxHealth
 end
@@ -5621,6 +5705,7 @@ state.diagnosticReport=function()
     end
     report.slowdown=state.slowdownStatus
     report.twistCharge=state.twistStatus
+    report.twistLastAuto=state.twistSample
     if camera then
         report.camera.stretchPower=state.stretchPower
         report.camera.horizontal=camera.CFrame.RightVector.Magnitude
