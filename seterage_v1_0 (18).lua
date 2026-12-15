@@ -1656,7 +1656,7 @@ do
     label("Slide animation speed: 1–2.5×",1864,24)
     numberInput(1865,1.6,1,2.5,function(v) state.slideRate=v end)
     toggle("twistCharge","Charge Indicator",1870)
-    label("Hold RMB to charge manually. ~ means estimated. The item sound signals full charge.",1871,44)
+    label("Hold RMB to charge. ~ means estimated. Release for a second and aim again to test charge retention.",1871,54)
 
     local slideNames = {
         RunningSlideAnimation2=true, RunningSlideAnimationReversed2=true,
@@ -1860,6 +1860,79 @@ do
             game:GetService("SoundService"):PlayLocalSound(cue)
         end)
     end
+    -- Inspect only local item state. Keep one aim / release / re-aim cycle.
+    local lastCycle
+    local function sampleCharge(data,now,percent,kind,aim)
+        local down=Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)==true
+        local mode=down or aim==true
+        local trace=data.trace
+        if not trace or (mode and not data.active and data.finished) then
+            trace={samples={}}
+            data.trace=trace
+            data.origin=now
+            data.active=false
+            data.presses=0
+            data.finished=nil
+            data.nextSample=0
+            data.released=nil
+            lastCycle=trace
+        end
+        if not data.toolFields or mode~=data.active then
+            data.toolFields={}
+            for key,value in pairs(data.tool:GetAttributes()) do
+                local name=normalized(key)
+                if name:find("charge",1,true) or name:find("aim",1,true) or name:find("ready",1,true) then
+                    table.insert(data.toolFields,key)
+                    if #data.toolFields>=10 then break end
+                end
+            end
+        end
+        local changed=mode~=data.active or data.lastButton~=down or data.lastAim~=aim
+        if mode and not data.active then
+            data.presses+=1
+        elseif not mode and data.active then
+            data.released=now
+            if data.presses>=2 then data.finished=true end
+        end
+        data.active,data.lastButton,data.lastAim=mode,down,aim
+        local afterRelease=not mode and data.released and now-data.released<1.25
+        if not changed and data.lastKind==kind and data.lastCue==data.heard then
+            if not mode and not afterRelease and data.lastValue==percent then return end
+            if now<data.nextSample then return end
+        end
+        data.nextSample=now+(afterRelease and 0.15 or 0.35)
+        data.lastKind,data.lastValue,data.lastCue=kind,percent,data.heard
+        local camera=Workspace.CurrentCamera
+        local hum=data.char:FindFirstChildOfClass("Humanoid")
+        local row={t=math.floor((now-data.origin)*1000),rmb=down,aim=aim,press=data.presses,
+            source=kind,percent=percent,rotation=hum and hum.AutoRotate,speed=hum and hum.WalkSpeed,
+            fov=camera and math.floor(camera.FieldOfView*10)/10}
+        for _,key in ipairs(data.toolFields) do
+            local v=data.tool:GetAttribute(key)
+            if type(v)=="boolean" or (type(v)=="number" and math.abs(v)<1e9) or (type(v)=="string" and #v<=32) then
+                row.fields=row.fields or {}
+                row.fields[key]=v
+            end
+        end
+        if data.heard>=data.origin then row.cueMs=math.floor((data.heard-data.origin)*1000) end
+        local rows=trace.samples
+        if #rows>=56 then table.remove(rows,2) end
+        rows[#rows+1]=row
+    end
+    local copyCycle
+    copyCycle=button("Copy Charge Test",1872,function()
+        if not lastCycle then
+            copyCycle.Text="Enable Charge Indicator and equip Twist of Fate"
+        else
+            local json=game:GetService("HttpService"):JSONEncode(lastCycle)
+            local copied=type(setclipboard)=="function" and pcall(setclipboard,json)
+            if not copied and state.presentDiagnostic then state.presentDiagnostic(json) end
+            copyCycle.Text=copied and "Charge test copied" or "Copy the JSON from Settings"
+        end
+        task.delay(3,function()
+            if state.alive then copyCycle.Text="Copy Charge Test" end
+        end)
+    end)
     -- Observe native aiming. Never hold, release or intercept the player's inputs.
     local function updateCharge(char,tool,now)
         local team=player.Team and player.Team.Name:lower()
@@ -1871,6 +1944,7 @@ do
         local data=session or newSession(char,tool)
         local percent,kind=progress(tool)
         local aiming=char:GetAttribute("Aiming")
+        sampleCharge(data,now,percent,kind,aiming)
         if aiming==nil then
             local bind=player:GetAttribute("kb_item")
             aiming=(not bind or bind=="" or bind=="MouseButton2")
@@ -1878,15 +1952,20 @@ do
                 and not Input:GetFocusedTextBox() and not (state.menuVisible and not collapsed)
                 and not state.freeCursor
         end
-        if not aiming or kind=="empty" or kind=="blocked" then
+        -- Display real stored or increasing charge even when the player is not aiming.
+        local stored=(kind=="measured" or kind=="full") and percent and percent>0
+        if (not aiming and not stored) or kind=="empty" or kind=="blocked" then
             data.started,data.completed,data.previous,data.notified=nil,nil,nil,nil
             state.twistStatus=nil
             charge.Visible=false
             return
         end
-        if not data.started then
+        if not aiming then
+            data.started,data.completed=nil,nil
+            if data.previous==nil then data.previous=percent end
+        elseif not data.started then
             data.started=now
-            data.previous=0
+            data.previous=data.previous or 0
         end
         charge.Visible=true
         local estimated=false
@@ -5657,7 +5736,7 @@ state.groupIds={}
 local function groupFor(section,y)
     if section=="survival"then
         if y>=1860 and y<=1865 then return "palletControls","Pallets",2 end
-        if y==1870 or y==1871 then return "twistCharge","Twist of Fate",3 end
+        if y>=1870 and y<=1872 then return "twistCharge","Twist of Fate",3 end
         if y>=9300 and y<9700 then return "emotes","Emotes",7 end
         if y>=3600 and y<=3900 then return "survivorProtection","Cheat Mode",5 end
         if y>=9000 then return "customAudio","Custom Sounds",7 end
