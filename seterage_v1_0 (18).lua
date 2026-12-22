@@ -1017,4 +1017,84 @@ ETab:CreateColorPicker({ Name = "Survivor", Color = State.ESPColorSurvivor, Flag
 ETab:CreateColorPicker({ Name = "Generator", Color = State.ESPColorGenerator, Flag = "ESPColorGenerator", Callback = function(v) State.ESPColorGenerator = v end })
 ETab:CreateColorPicker({ Name = "Pallet", Color = State.ESPColorPallet, Flag = "ESPColorPallet", Callback = function(v) State.ESPColorPallet = v end })
 ETab:CreateColorPicker({ Name = "Hook", Color = State.ESPColorHook, Flag = "ESPColorHook", Callback = function(v) State.ESPColorHook = v end })
-ETab:CreateColorPicker({ Name = "Exit", Color = State.ESPColorExit, Flag = "ESPColorExit", Callback = function(v) State.ESPColorExit =
+ETab:CreateColorPicker({ Name = "Exit", Color = State.ESPColorExit, Flag = "ESPColorExit", Callback = function(v) State.ESPColorExit = v end })
+ETab:CreateColorPicker({ Name = "Window", Color = State.ESPColorWindow, Flag = "ESPColorWindow", Callback = function(v) State.ESPColorWindow = v end })
+
+-- Misc
+local MTab = Window:CreateTab("Misc", "settings")
+MTab:CreateSection("Movement")
+MTab:CreateToggle({ Name = "Speed Hack", CurrentValue = State.SpeedHack, Flag = "SpeedHack", Callback = function(v) State.SpeedHack = v end })
+MTab:CreateSlider({ Name = "WalkSpeed", Range = {16, 150}, Increment = 2, CurrentValue = State.WalkSpeed, Flag = "WalkSpeed", Callback = function(v) State.WalkSpeed = v end })
+MTab:CreateSlider({ Name = "JumpPower", Range = {50, 200}, Increment = 5, CurrentValue = State.JumpPower, Flag = "JumpPower", Callback = function(v) State.JumpPower = v end })
+MTab:CreateToggle({ Name = "Noclip", CurrentValue = State.Noclip, Flag = "Noclip", Callback = function(v) State.Noclip = v end })
+MTab:CreateToggle({ Name = "Anti Fall / Ragdoll", CurrentValue = State.AntiFall, Flag = "AntiFall", Callback = function(v) State.AntiFall = v end })
+MTab:CreateToggle({ Name = "No Slowdown", CurrentValue = State.NoSlow, Flag = "NoSlow", Callback = function(v) State.NoSlow = v end })
+
+MTab:CreateSection("Visuals")
+MTab:CreateToggle({ Name = "Fullbright", CurrentValue = State.Fullbright, Flag = "Fullbright", Callback = function(v) State.Fullbright = v; applyFullbright() end })
+MTab:CreateToggle({ Name = "FPS Boost", CurrentValue = State.FPSBoost, Flag = "FPSBoost", Callback = function(v) State.FPSBoost = v; applyFPSBoost() end })
+MTab:CreateToggle({ Name = "Camera FOV (anti-jitter)", CurrentValue = State.CameraFOV, Flag = "CameraFOV", Callback = function(v) State.CameraFOV = v end })
+MTab:CreateSlider({ Name = "FOV Value", Range = {50, 130}, Increment = 1, CurrentValue = State.CameraFOVValue, Flag = "CameraFOVValue", Callback = function(v) State.CameraFOVValue = v end })
+
+MTab:CreateSection("Other")
+MTab:CreateToggle({ Name = "Anti AFK", CurrentValue = State.AntiAFK, Flag = "AntiAFK", Callback = function(v) State.AntiAFK = v; applyAntiAFK() end })
+MTab:CreateToggle({ Name = "Fake Name", CurrentValue = State.FakeName, Flag = "FakeName", Callback = function(v) State.FakeName = v; if v then applyFakeName() end end })
+MTab:CreateInput({ Name = "Fake Name Text", CurrentValue = State.FakeNameValue, Flag = "FakeNameValue", Callback = function(v) State.FakeNameValue = v end })
+
+MTab:CreateSection("Config")
+MTab:CreateButton({ Name = "Save Config Now", Callback = function() saveConfig(); print("[VDHub] Config saved") end })
+MTab:CreateButton({ Name = "Load Config Now", Callback = function()
+    if loadConfig() then
+        applyAllFromState()
+        print("[VDHub] Config loaded — перезапустите скрипт для применения UI")
+    else
+        print("[VDHub] Config not found")
+    end
+end })
+MTab:CreateButton({ Name = "Reset Config", Callback = function()
+    if delfile then pcall(delfile, CONFIG_FILE) end
+    print("[VDHub] Config reset")
+end })
+
+MTab:CreateSection("Debug")
+MTab:CreateButton({ Name = "Dump UI (во время скилл-чека)", Callback = function()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then print("[DUMP] нет PlayerGui"); return end
+    print("=== DUMP PlayerGui ===")
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") and d.Visible then
+            local t = "-"
+            if d:IsA("TextLabel") then t = d.Text
+            elseif d:IsA("TextButton") then t = d.Text end
+            print(string.format("[%s] %s Pos=%s Size=%s Text=%s", d.ClassName, d.Name, tostring(d.Position), tostring(d.Size), t))
+        end
+    end
+    print("=== END ===")
+end })
+
+MTab:CreateButton({ Name = "Dump Workspace Objects", Callback = function()
+    print("=== DUMP Workspace ===")
+    local counts = { gen = 0, pallet = 0, hook = 0, window = 0, exit = 0 }
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local n = (d.Name or ""):lower()
+            if n:find("gen") then counts.gen = counts.gen + 1; print("GEN:", d:GetFullName()) end
+            if n:find("pallet") then counts.pallet = counts.pallet + 1; print("PALLET:", d:GetFullName()) end
+            if n:find("hook") then counts.hook = counts.hook + 1; print("HOOK:", d:GetFullName()) end
+            if n:find("window") or n:find("vault") then counts.window = counts.window + 1; print("WINDOW:", d:GetFullName()) end
+            if n:find("exit") or n:find("gate") or n:find("escape") then counts.exit = counts.exit + 1; print("EXIT:", d:GetFullName()) end
+        end
+    end
+    print(string.format("=== SUMMARY: gen=%d pallets=%d hooks=%d windows=%d exits=%d ===", counts.gen, counts.pallet, counts.hook, counts.window, counts.exit))
+end })
+
+MTab:CreateButton({ Name = "Dump Twist Input", Callback = function()
+    print("=== DUMP Twist ===")
+    print("mouse2press:", mouse2press and "OK" or "nil")
+    print("mouse2release:", mouse2release and "OK" or "nil")
+    print("keypress:", keypress and "OK" or "nil")
+    print("current charge:", getChargePercent(), "charged:", charge.charged)
+    print("Twist tool:", findTwistTool() and "FOUND" or "NO")
+end })
+
+Rayfield:LoadConfiguration()
